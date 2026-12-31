@@ -14,6 +14,7 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  RotateCcw,
   RotateCw,
   SlidersHorizontal,
   Trash2,
@@ -28,6 +29,10 @@ import {
   getLanguageMeta,
   type SupportedLanguage,
 } from '../lib/languages';
+import {
+  analyzeBlockOcrQuality,
+  analyzePageOcrQuality,
+} from '../lib/ocrQualityAnalyzer';
 import { getPageQualityFlags, PAGE_QUALITY_LABELS } from '../lib/pageQuality';
 import type { VisualFilterOptions, VisualFilterPreset } from '../lib/visualFilters';
 import type {
@@ -143,7 +148,7 @@ export function SideBySideEditor({
         <button
           type="button"
           onClick={onBackToGrid}
-          className="mt-4 min-h-[44px] px-4 py-2 rounded-xl bg-teal-700 text-white text-sm font-semibold"
+          className="mt-4 min-h-[44px] px-4 py-2 rounded-xl bg-[#087F73] text-white text-sm font-semibold"
         >
           Sayfalara Dön
         </button>
@@ -179,6 +184,7 @@ export function SideBySideEditor({
     0,
   );
   const qualityFlags = getPageQualityFlags(page);
+  const pageQualityReport = analyzePageOcrQuality(page.blocks);
   const warningCount = unreadableCount + uncertainCount + qualityFlags.length;
 
   const copyText = async (text: string, key: string, label: string) => {
@@ -222,7 +228,18 @@ export function SideBySideEditor({
   };
 
   const updateSingleBlock = (blockId: string, patch: Partial<OcrBlock>) => {
-    const next = page.blocks.map((b) => (b.id === blockId ? { ...b, ...patch } : b));
+    const next = page.blocks.map((b) => {
+      if (b.id !== blockId) return b;
+      const isEditingText =
+        'text' in patch && patch.text !== undefined && patch.text !== b.text;
+      return {
+        ...b,
+        ...patch,
+        ...(isEditingText && b.originalOcrText === undefined
+          ? { originalOcrText: b.text }
+          : {}),
+      };
+    });
     onUpdateBlocks(page.id, next);
   };
 
@@ -254,7 +271,7 @@ export function SideBySideEditor({
   };
 
   return (
-    <div className="space-y-3 pb-16 lg:pb-0">
+    <div className="space-y-3 pb-6 lg:pb-0">
       {/* Editor Top Navigation Bar */}
       <div className="bg-white border border-slate-200 rounded-2xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex items-center gap-2">
@@ -277,7 +294,7 @@ export function SideBySideEditor({
             >
               <ArrowLeft className="w-4 h-4" />
             </button>
-            <span className="px-2 text-xs font-semibold text-[#0F2540] font-tabular whitespace-nowrap">
+            <span className="px-2 text-xs font-semibold text-[#10243D] font-tabular whitespace-nowrap">
               {pageNumber} / {pages.length}
             </span>
             <button
@@ -321,7 +338,7 @@ export function SideBySideEditor({
               className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition-colors whitespace-nowrap"
             >
               {copiedKey === 'all' ? (
-                <Check className="w-3.5 h-3.5 text-teal-700" />
+                <Check className="w-3.5 h-3.5 text-[#087F73]" />
               ) : (
                 <Copy className="w-3.5 h-3.5 text-slate-500" />
               )}
@@ -333,7 +350,7 @@ export function SideBySideEditor({
             type="button"
             disabled={page.status === 'processing'}
             onClick={() => onRunOcrForPage(page.id)}
-            className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#0F2540] hover:bg-[#163459] text-xs font-semibold text-white flex items-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap"
+            className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#10243D] hover:bg-[#163459] text-xs font-semibold text-white flex items-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap"
           >
             {page.status === 'processing' ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-300" />
@@ -352,7 +369,7 @@ export function SideBySideEditor({
                 ? 'Metin yok: önce OCR çalıştırılıp ardından çevrilir'
                 : undefined
             }
-            className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-45 text-xs font-semibold text-white flex items-center gap-1.5 transition-colors whitespace-nowrap"
+            className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#087F73] hover:bg-[#06665C] disabled:opacity-45 text-xs font-semibold text-white flex items-center gap-1.5 transition-colors whitespace-nowrap"
           >
             {page.translating ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -378,7 +395,7 @@ export function SideBySideEditor({
                 onClick={onAddPages}
                 title="Sayfa ekle"
                 aria-label="Sayfa ekle"
-                className="w-6 h-6 flex items-center justify-center rounded-md hover:bg-teal-50 text-teal-700"
+                className="w-6 h-6 flex items-center justify-center rounded-md hover:bg-teal-50 text-[#087F73]"
               >
                 <Plus className="w-4 h-4" />
               </button>
@@ -404,7 +421,7 @@ export function SideBySideEditor({
                   type="button"
                   onClick={() => onSelectPage(item.id)}
                   className={`relative w-full aspect-[3/4] rounded-lg overflow-hidden border-2 transition-colors ${
-                    active ? 'border-teal-700 ring-2 ring-teal-700/15' : 'border-transparent hover:border-slate-300'
+                    active ? 'border-[#087F73] ring-2 ring-teal-700/15' : 'border-transparent hover:border-slate-300'
                   }`}
                 >
                   <BlobImage
@@ -414,7 +431,7 @@ export function SideBySideEditor({
                   />
                   <span
                     className={`absolute bottom-1 left-1 px-1.5 py-0.5 rounded text-[10px] font-tabular font-semibold ${
-                      active ? 'bg-teal-700 text-white' : 'bg-[#0F2540]/80 text-white'
+                      active ? 'bg-[#087F73] text-white' : 'bg-[#10243D]/80 text-white'
                     }`}
                   >
                     {idx + 1}
@@ -549,7 +566,7 @@ export function SideBySideEditor({
                 <button
                   type="button"
                   onClick={() => onRetakePage(page.id)}
-                  className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg hover:bg-teal-50 text-teal-700"
+                  className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg hover:bg-teal-50 text-[#087F73]"
                   title="Yeniden çek"
                   aria-label="Sayfayı yeniden çek"
                 >
@@ -572,7 +589,7 @@ export function SideBySideEditor({
                   {warningCount > 0 ? (
                     <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700 mt-0.5" />
                   ) : (
-                    <CheckCircle2 className="w-4 h-4 shrink-0 text-teal-700 mt-0.5" />
+                    <CheckCircle2 className="w-4 h-4 shrink-0 text-[#087F73] mt-0.5" />
                   )}
                   <span className="leading-snug">
                     {warningCount === 0
@@ -590,7 +607,7 @@ export function SideBySideEditor({
                 {/* 2. Dewarp Action */}
                 <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl border border-slate-200 bg-[#F5F7F9]">
                   <div className="min-w-0">
-                    <div className="text-xs font-semibold text-[#0F2540]">
+                    <div className="text-xs font-semibold text-[#10243D]">
                       Dewarp (Şerit Kavis Düzeltme)
                     </div>
                     <div className="text-[11px] text-slate-500">
@@ -600,7 +617,7 @@ export function SideBySideEditor({
                   <button
                     type="button"
                     onClick={() => setDewarpOpen(true)}
-                    className="min-h-[34px] px-3 rounded-lg bg-[#0F2540] hover:bg-[#163459] text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    className="min-h-[34px] px-3 rounded-lg bg-[#10243D] hover:bg-[#163459] text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
                   >
                     <Waves className="w-3.5 h-3.5 text-teal-300" />
                     <span>Aç</span>
@@ -611,7 +628,7 @@ export function SideBySideEditor({
                 {onToggleOtaTranscription && (
                   <label className="flex items-center justify-between gap-2 p-2.5 rounded-xl border border-slate-200 bg-[#F5F7F9] cursor-pointer">
                     <div className="min-w-0">
-                      <div className="text-xs font-semibold text-[#0F2540]">
+                      <div className="text-xs font-semibold text-[#10243D]">
                         Osmanlıca (OTA) transkripsiyon + çeviri
                       </div>
                       <div className="text-[11px] text-slate-500">
@@ -622,7 +639,7 @@ export function SideBySideEditor({
                       type="checkbox"
                       checked={otaTranscription}
                       onChange={(e) => onToggleOtaTranscription(e.target.checked)}
-                      className="w-4 h-4 accent-teal-700 rounded shrink-0"
+                      className="w-4 h-4 accent-[#087F73] rounded shrink-0"
                     />
                   </label>
                 )}
@@ -657,7 +674,7 @@ export function SideBySideEditor({
                           }}
                           className={`min-h-[34px] px-2 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap ${
                             filterPreset === opt.id
-                              ? 'bg-[#0F2540] text-white'
+                              ? 'bg-[#10243D] text-white'
                               : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                           }`}
                         >
@@ -682,7 +699,7 @@ export function SideBySideEditor({
                           onChange={(e) => setBrightness(Number(e.target.value))}
                           onMouseUp={() => void applyFilter(filterPreset, brightness, contrast)}
                           onTouchEnd={() => void applyFilter(filterPreset, brightness, contrast)}
-                          className="w-full accent-teal-700"
+                          className="w-full accent-[#087F73]"
                         />
                       </label>
                       <label className="space-y-1">
@@ -701,7 +718,7 @@ export function SideBySideEditor({
                           onChange={(e) => setContrast(Number(e.target.value))}
                           onMouseUp={() => void applyFilter(filterPreset, brightness, contrast)}
                           onTouchEnd={() => void applyFilter(filterPreset, brightness, contrast)}
-                          className="w-full accent-teal-700"
+                          className="w-full accent-[#087F73]"
                         />
                       </label>
                     </div>
@@ -711,7 +728,7 @@ export function SideBySideEditor({
                         type="button"
                         disabled={isApplyingFilter}
                         onClick={() => void applyFilter(filterPreset, brightness, contrast)}
-                        className="text-teal-700 font-semibold hover:underline whitespace-nowrap"
+                        className="text-[#087F73] font-semibold hover:underline whitespace-nowrap"
                       >
                         {isApplyingFilter ? 'Uygulanıyor...' : 'Uygula'}
                       </button>
@@ -747,10 +764,41 @@ export function SideBySideEditor({
           >
             <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
               <div>
-                <h3 className="text-sm font-semibold text-[#0F2540]">Çözümlenen Metin</h3>
+                <h3 className="text-sm font-semibold text-[#10243D]">Çözümlenen Metin</h3>
                 <p className="text-xs text-slate-500 font-tabular">
                   {page.blocks.length} yapısal blok · otomatik kaydedilir
                 </p>
+                {page.blocks.length > 0 && (
+                  <p className="text-[11px] text-slate-500 font-tabular mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span
+                      className={
+                        pageQualityReport.confidence === 'high'
+                          ? 'text-[#087F73] font-medium'
+                          : pageQualityReport.confidence === 'medium'
+                            ? 'text-amber-700 font-medium'
+                            : 'text-red-700 font-medium'
+                      }
+                    >
+                      Güven: %{pageQualityReport.score}
+                    </span>
+                    {pageQualityReport.totalDiacritics > 0 && (
+                      <span>Hareke: {pageQualityReport.totalDiacritics}</span>
+                    )}
+                    {pageQualityReport.totalSuspects > 0 && (
+                      <span className="text-amber-700">
+                        Şüpheli: {pageQualityReport.totalSuspects}
+                      </span>
+                    )}
+                    {pageQualityReport.mixedScriptLineCount > 0 && (
+                      <span>Karma satır: {pageQualityReport.mixedScriptLineCount}</span>
+                    )}
+                    {pageQualityReport.editedBlockCount > 0 && (
+                      <span className="text-[#10243D]">
+                        Düzenlenen: {pageQualityReport.editedBlockCount}
+                      </span>
+                    )}
+                  </p>
+                )}
               </div>
 
               {hasTranslations && (
@@ -803,7 +851,7 @@ export function SideBySideEditor({
 
             {page.status === 'processing' && (
               <div className="py-10 text-center space-y-2">
-                <Loader2 className="w-6 h-6 animate-spin text-teal-700 mx-auto" />
+                <Loader2 className="w-6 h-6 animate-spin text-[#087F73] mx-auto" />
                 <p className="text-sm text-slate-600">Sayfa okunuyor...</p>
               </div>
             )}
@@ -819,7 +867,7 @@ export function SideBySideEditor({
                   <button
                     type="button"
                     onClick={() => onRunOcrForPage(page.id)}
-                    className="min-h-[42px] px-4 py-2 rounded-xl bg-teal-700 text-white text-xs font-semibold"
+                    className="min-h-[42px] px-4 py-2 rounded-xl bg-[#087F73] text-white text-xs font-semibold"
                   >
                     Sayfayı Oku (OCR)
                   </button>
@@ -844,6 +892,20 @@ export function SideBySideEditor({
                 const showTranslation =
                   hasTranslations &&
                   (textViewMode === 'translation' || textViewMode === 'both');
+                const blockReport = analyzeBlockOcrQuality(blk);
+                const suspectSummary =
+                  blockReport.suspects.length > 0
+                    ? blockReport.suspects
+                        .slice(0, 3)
+                        .map((s) =>
+                          s.kind === 'orphan_diacritic'
+                            ? 'Askıda hareke'
+                            : s.kind === 'replacement_char'
+                              ? 'Bozuk karakter'
+                              : s.value,
+                        )
+                        .join(', ')
+                    : '';
 
                 return (
                   <div
@@ -937,12 +999,12 @@ export function SideBySideEditor({
                           onClick={() =>
                             void copyText(blk.text, blk.id, 'Blok metni kopyalandı.')
                           }
-                          className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-slate-500 hover:text-teal-700 hover:bg-teal-50"
+                          className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-slate-500 hover:text-[#087F73] hover:bg-teal-50"
                           title="Bloğu kopyala"
                           aria-label="Bloğu kopyala"
                         >
                           {copiedKey === blk.id ? (
-                            <Check className="w-3.5 h-3.5 text-teal-700" />
+                            <Check className="w-3.5 h-3.5 text-[#087F73]" />
                           ) : (
                             <Copy className="w-3.5 h-3.5" />
                           )}
@@ -979,9 +1041,48 @@ export function SideBySideEditor({
                     {/* Original Verbatim OCR Textarea */}
                     {showOriginal && (
                       <div>
-                        {showTranslation && (
-                          <div className="text-[11px] font-medium text-slate-500 mb-1">
-                            Asıl Metin
+                        {(showTranslation || blockReport.hasUserEdit) && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                            <div className="text-[11px] font-medium text-slate-500">
+                              {showTranslation
+                                ? 'Asıl Metin'
+                                : 'Kullanıcı düzeltmesi (ham OCR korundu)'}
+                            </div>
+                            {blockReport.hasUserEdit &&
+                              blk.originalOcrText !== undefined && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateSingleBlock(blk.id, {
+                                      text: blk.originalOcrText,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[#087F73] hover:text-[#06655B] transition-colors"
+                                  title="Ham OCR çıktısına geri dön"
+                                >
+                                  <RotateCcw className="w-3 h-3" />
+                                  <span>Orijinal OCR&apos;a Dön</span>
+                                </button>
+                              )}
+                          </div>
+                        )}
+                        {(blockReport.suspects.length > 0 ||
+                          blockReport.mixedScriptLineCount > 0) && (
+                          <div className="mb-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px]">
+                            {blockReport.suspects.length > 0 && (
+                              <span className="inline-flex items-center gap-1 text-amber-800">
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                                <span>
+                                  {blockReport.suspects.length} şüpheli ({suspectSummary}
+                                  {blockReport.suspects.length > 3 ? '…' : ''})
+                                </span>
+                              </span>
+                            )}
+                            {blockReport.mixedScriptLineCount > 0 && (
+                              <span className="text-slate-500">
+                                {blockReport.mixedScriptLineCount} karma AR/Latin satır
+                              </span>
+                            )}
                           </div>
                         )}
                         <textarea
@@ -991,7 +1092,7 @@ export function SideBySideEditor({
                           onChange={(e) =>
                             updateSingleBlock(blk.id, { text: e.target.value })
                           }
-                          className={`w-full rounded-xl border border-slate-200 px-3 py-2.5 text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700 resize-y ${
+                          className={`w-full rounded-xl border border-slate-200 px-3 py-2.5 text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-[#087F73] resize-y [unicode-bidi:plaintext] ${
                             blk.dir === 'rtl'
                               ? 'font-arabic text-right text-lg leading-loose'
                               : blk.type === 'heading'
@@ -1030,7 +1131,7 @@ export function SideBySideEditor({
                               translation: e.target.value,
                             })
                           }
-                          className="w-full rounded-xl border border-teal-200 bg-teal-50/30 px-3 py-2.5 text-sm text-slate-800 font-book-serif leading-relaxed focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700 resize-y"
+                          className="w-full rounded-xl border border-teal-200 bg-teal-50/30 px-3 py-2.5 text-sm text-slate-800 font-book-serif leading-relaxed focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-[#087F73] resize-y"
                         />
                       </div>
                     )}
@@ -1056,7 +1157,7 @@ export function SideBySideEditor({
       {/* Inline Dewarp Modal */}
       {dewarpOpen && (
         <div
-          className="fixed inset-0 z-50 bg-[#0F2540]/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          className="fixed inset-0 z-50 bg-[#10243D]/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
           onClick={() => setDewarpOpen(false)}
         >
           <div
@@ -1065,7 +1166,7 @@ export function SideBySideEditor({
           >
             <div className="sm:hidden w-10 h-1.5 bg-slate-300 rounded-full mx-auto mt-3 shrink-0" />
             <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-100 shrink-0">
-              <h3 className="text-sm font-semibold text-[#0F2540]">
+              <h3 className="text-sm font-semibold text-[#10243D]">
                 Dewarp (Şerit Kavis Düzeltme)
               </h3>
               <button

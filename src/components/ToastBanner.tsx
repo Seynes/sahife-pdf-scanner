@@ -16,7 +16,7 @@ export function ToastBanner({ toast, onDismiss }: ToastBannerProps) {
 
   const styles =
     toast.tone === 'success'
-      ? 'bg-[#0F2540] text-white border-[#0F2540]'
+      ? 'bg-[#10243D] text-white border-[#10243D]'
       : toast.tone === 'error'
         ? 'bg-red-800 text-white border-red-900'
         : 'bg-slate-800 text-white border-slate-700';
@@ -40,7 +40,7 @@ export function ToastBanner({ toast, onDismiss }: ToastBannerProps) {
         <Icon
           className={`w-4 h-4 shrink-0 ${
             toast.tone === 'success'
-              ? 'text-teal-300'
+              ? 'text-[#35C9B8]'
               : toast.tone === 'error'
                 ? 'text-red-200'
                 : 'text-sky-200'

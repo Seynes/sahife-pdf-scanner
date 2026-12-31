@@ -8,7 +8,6 @@ import {
   Paragraph,
   TextRun,
 } from 'docx';
-import { jsPDF } from 'jspdf';
 import JSZip from 'jszip';
 import type { BlockLocation, BlockType, BookPage, ExportContentMode } from '../types';
 import { buildAlternatingPages, type ExportPageLayout } from './bilingualPages';
@@ -18,6 +17,12 @@ import {
   getLanguageDirection,
   type SupportedLanguage,
 } from './languages';
+import {
+  generateProfessionalPdf,
+  mapLegacyContentModeToPdfMode,
+  type PdfBuildResult,
+  type PdfExportOptions,
+} from './pdfEngine';
 
 export interface ExportOptions {
   /** Tercümesi eksik bloklarda asıl metni [Tercümesi eksik] uyarısıyla koru (varsayılan: true). */
@@ -744,46 +749,6 @@ ${fnHtml}
   triggerDownload(epubBlob, `${sanitizeFilename(projectTitle)}.epub`);
 }
 
-function wrapTextForCanvas(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  maxWidth: number,
-): string[] {
-  const paragraphs = text.split(/\r?\n/);
-  const lines: string[] = [];
-
-  for (const para of paragraphs) {
-    const trimmed = para.trim();
-    if (!trimmed) {
-      lines.push('');
-      continue;
-    }
-    const words = trimmed.split(/\s+/);
-    let currentLine = '';
-
-    for (const word of words) {
-      const candidate = currentLine ? `${currentLine} ${word}` : word;
-      if (ctx.measureText(candidate).width <= maxWidth) {
-        currentLine = candidate;
-      } else {
-        if (currentLine) {
-          lines.push(currentLine);
-          currentLine = word;
-        } else {
-          // Single very long word
-          lines.push(word);
-          currentLine = '';
-        }
-      }
-    }
-    if (currentLine) {
-      lines.push(currentLine);
-    }
-  }
-
-  return lines;
-}
-
 export async function exportToPdf(
   projectTitle: string,
   pages: BookPage[],
@@ -791,252 +756,105 @@ export async function exportToPdf(
   includePageNumbers: boolean,
   layout: ExportPageLayout = 'single',
   options: ExportOptions = {},
-): Promise<void> {
-  if (document.fonts && document.fonts.ready) {
-    await document.fonts.ready;
-  }
-
-  // A4 at ~150 DPI for crisp Turkish & diacriticized Arabic rendering
-  const PAGE_W = 1240;
-  const PAGE_H = 1754;
-  const MARGIN_X = 104;
-  const MARGIN_TOP = 108;
-  const MARGIN_BOTTOM = 104;
-  const CONTENT_W = PAGE_W - MARGIN_X * 2;
-  const MAX_Y = PAGE_H - MARGIN_BOTTOM;
-
-  const pdf = new jsPDF({
-    orientation: 'portrait',
-    unit: 'mm',
-    format: 'a4',
-    compress: true,
+  pdfOptions: PdfExportOptions = {},
+): Promise<PdfBuildResult> {
+  const effectiveMode =
+    pdfOptions.exportMode ?? mapLegacyContentModeToPdfMode(mode, layout);
+  return generateProfessionalPdf(projectTitle, pages, {
+    ...pdfOptions,
+    exportMode: effectiveMode,
+    includeFallbackForMissing:
+      pdfOptions.includeFallbackForMissing ?? options.includeFallbackForMissing ?? true,
+    sourceLang: pdfOptions.sourceLang ?? options.sourceLang,
+    targetLang: pdfOptions.targetLang ?? options.targetLang,
+    headerFooter: {
+      showHeader: pdfOptions.headerFooter?.showHeader ?? false,
+      headerText: pdfOptions.headerFooter?.headerText,
+      showFooter: pdfOptions.headerFooter?.showFooter ?? false,
+      footerText: pdfOptions.headerFooter?.footerText,
+      includePageNumbers:
+        pdfOptions.headerFooter?.includePageNumbers ?? includePageNumbers,
+    },
   });
+}
 
-  const canvas = document.createElement('canvas');
-  canvas.width = PAGE_W;
-  canvas.height = PAGE_H;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('PDF oluşturma bağlamı başlatılamadı.');
-
-  let pdfPageCount = 0;
-
-  const resetCanvasPage = (sourcePageLabel?: string) => {
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, PAGE_W, PAGE_H);
-
-    if (sourcePageLabel) {
-      ctx.save();
-      ctx.font = '500 18px "Plus Jakarta Sans", sans-serif';
-      ctx.fillStyle = '#64748B';
-      ctx.direction = 'ltr';
-      ctx.textAlign = 'center';
-      ctx.fillText(sourcePageLabel, PAGE_W / 2, 64);
-      ctx.restore();
-    }
-  };
-
-  const commitCanvasPage = (footerNumber?: number) => {
-    if (footerNumber !== undefined) {
-      ctx.save();
-      ctx.font = '500 18px "Plus Jakarta Sans", sans-serif';
-      ctx.fillStyle = '#64748B';
-      ctx.direction = 'ltr';
-      ctx.textAlign = 'center';
-      ctx.fillText(String(footerNumber), PAGE_W / 2, PAGE_H - 48);
-      ctx.restore();
-    }
-
-    const imgData = canvas.toDataURL('image/jpeg', 0.92);
-    if (pdfPageCount > 0) {
-      pdf.addPage('a4', 'portrait');
-    }
-    pdf.addImage(imgData, 'JPEG', 0, 0, 210, 297, undefined, 'FAST');
-    pdfPageCount += 1;
-  };
-
-  // Cover/Title header on first page
-  resetCanvasPage();
-  let y = MARGIN_TOP;
-
-  ctx.save();
-  ctx.font = '700 40px "Lora", Georgia, serif';
-  ctx.fillStyle = '#0F172A';
-  ctx.direction = 'ltr';
-  ctx.textAlign = 'left';
-  const titleLines = wrapTextForCanvas(ctx, projectTitle, CONTENT_W);
-  for (const line of titleLines) {
-    ctx.fillText(line, MARGIN_X, y);
-    y += 52;
-  }
-  ctx.strokeStyle = '#E2E8F0';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(MARGIN_X, y + 6);
-  ctx.lineTo(PAGE_W - MARGIN_X, y + 6);
-  ctx.stroke();
-  ctx.restore();
-  y += 42;
-
-  let hasWrittenAnyContent = false;
-
-  const isAlternating =
-    mode === 'alternating' || (mode === 'bilingual' && layout === 'alternating-ar-tr');
+/**
+ * Çözümlenmiş sayfaları UTF-8 düz metin (`.txt`) olarak dışa aktarır.
+ * Asıl metin, tercüme, iki dilli ve arka arka modlarını destekler.
+ */
+export function exportToText(
+  projectTitle: string,
+  pages: BookPage[],
+  mode: ExportContentMode,
+  includePageNumbers: boolean,
+  layout: ExportPageLayout = 'single',
+  options: ExportOptions = {},
+): void {
   const units = resolveExportUnits(pages, mode, layout, projectTitle, options);
+  const chunks: string[] = [];
 
-  units.forEach((unit) => {
-    const items = unit.items;
-    if (items.length === 0) return;
-
-    const headerLabel =
-      isAlternating && unit.role === 'translation'
-        ? [
-            unit.bookTitle || projectTitle,
-            unit.referenceLabel || `Asıl sayfa ${unit.sourcePageNumber ?? unit.pageNumber}'in Türkçe tercümesi`,
-            unit.sectionHeading,
-          ]
-            .filter(Boolean)
-            .join(' · ')
-        : isAlternating
-          ? unit.label
-          : `Kaynak ${unit.label}`;
-
-    if (hasWrittenAnyContent) {
-      commitCanvasPage(includePageNumbers ? pdfPageCount + 1 : undefined);
-      resetCanvasPage(includePageNumbers || isAlternating ? headerLabel : undefined);
-      y = MARGIN_TOP;
-    } else if (includePageNumbers || isAlternating) {
-      ctx.save();
-      ctx.font = '500 18px "Plus Jakarta Sans", sans-serif';
-      ctx.fillStyle = isAlternating && unit.role === 'translation' ? '#0F766E' : '#64748B';
-      ctx.direction = 'ltr';
-      ctx.textAlign = 'left';
-      ctx.fillText(headerLabel, MARGIN_X, y);
-      ctx.restore();
-      y += 34;
+  for (const unit of units) {
+    const headerLines: string[] = [];
+    if (includePageNumbers) {
+      headerLines.push(`=== ${unit.label} (Sayfa ${unit.pageNumber}) ===`);
     }
-
-    hasWrittenAnyContent = true;
-
-    const bodyItems = items.filter((it) => it.kind !== 'footnote');
-    const footnoteItems = items.filter((it) => it.kind === 'footnote');
-
-    const drawItem = (item: ExportLineItem, isFirstFootnote: boolean) => {
-      const isRtl = item.dir === 'rtl';
-      const isMarginalia = item.kind === 'hasiye' || item.kind === 'interlinear';
-      const fontSize =
-        item.kind === 'heading'
-          ? isRtl
-            ? 34
-            : 30
-          : item.kind === 'subheading'
-            ? isRtl
-              ? 28
-              : 24
-            : item.kind === 'footnote' || isMarginalia
-              ? isRtl
-                ? 22
-                : 18
-              : isRtl
-                ? 26
-                : 22;
-      const lineHeight =
-        item.kind === 'footnote' || isMarginalia
-          ? isRtl
-            ? 40
-            : 28
-          : isRtl
-            ? 50
-            : Math.round(fontSize * 1.56);
-
-      const fontWeight =
-        item.kind === 'heading' || item.kind === 'subheading' ? '700' : '400';
-      const fontStyle =
-        item.isTranslation || item.kind === 'interlinear' ? 'italic' : 'normal';
-      const fontFamily = isRtl
-        ? '"Amiri", "Noto Naskh Arabic", "Traditional Arabic", serif'
-        : '"Lora", Georgia, serif';
-
-      ctx.font = `${fontStyle} ${fontWeight} ${fontSize}px ${fontFamily}`;
-
+    if (unit.referenceLabel) {
+      headerLines.push(`[${unit.referenceLabel}]`);
+    }
+    const bodyLines = unit.items.map((item) => {
       const prefix =
         item.kind === 'footnote' && item.footnoteMarker
-          ? `${item.isMissingFallback ? '[Tercümesi eksik — Asıl metin] ' : ''}[${item.footnoteMarker}] `
-          : getItemPrefix(item);
-      const lines = wrapTextForCanvas(ctx, `${prefix}${item.text}`, CONTENT_W);
-
-      const blockTopPad =
-        item.kind === 'heading'
-          ? 20
-          : item.kind === 'subheading'
-            ? 14
-            : isFirstFootnote
-              ? 28
-              : 4;
-
-      if (y + blockTopPad + lineHeight > MAX_Y) {
-        commitCanvasPage(includePageNumbers ? pdfPageCount + 1 : undefined);
-        resetCanvasPage(includePageNumbers || isAlternating ? `${headerLabel} (devam)` : undefined);
-        y = MARGIN_TOP;
-      }
-
-      y += blockTopPad;
-
-      if (isFirstFootnote) {
-        ctx.save();
-        ctx.strokeStyle = '#CBD5E1';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(MARGIN_X, y - 16);
-        ctx.lineTo(MARGIN_X + 260, y - 16);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      ctx.save();
-      ctx.font = `${fontStyle} ${fontWeight} ${fontSize}px ${fontFamily}`;
-      ctx.fillStyle =
-        item.kind === 'footnote'
-          ? '#475569'
-          : item.isTranslation
-            ? '#334155'
-            : '#0F172A';
-      ctx.direction = isRtl ? 'rtl' : 'ltr';
-      ctx.textAlign = isRtl ? 'right' : 'left';
-      const drawX = isRtl ? PAGE_W - MARGIN_X : MARGIN_X;
-
-      for (const line of lines) {
-        if (y + lineHeight > MAX_Y) {
-          ctx.restore();
-          commitCanvasPage(includePageNumbers ? pdfPageCount + 1 : undefined);
-          resetCanvasPage(includePageNumbers || isAlternating ? `${headerLabel} (devam)` : undefined);
-          y = MARGIN_TOP;
-          ctx.save();
-          ctx.font = `${fontStyle} ${fontWeight} ${fontSize}px ${fontFamily}`;
-          ctx.fillStyle =
-            item.kind === 'footnote'
-              ? '#475569'
-              : item.isTranslation
-                ? '#334155'
-                : '#0F172A';
-          ctx.direction = isRtl ? 'rtl' : 'ltr';
-          ctx.textAlign = isRtl ? 'right' : 'left';
-        }
-        ctx.fillText(line, drawX, y);
-        y += lineHeight;
-      }
-      ctx.restore();
-
-      y += item.kind === 'footnote' ? 8 : item.isTranslation ? 18 : 12;
-    };
-
-    for (const item of bodyItems) {
-      drawItem(item, false);
-    }
-    footnoteItems.forEach((fn, idx) => {
-      drawItem(fn, idx === 0);
+          ? `[${item.footnoteMarker}] `
+          : item.kind === 'hasiye'
+            ? '[Haşiye] '
+            : item.kind === 'interlinear'
+              ? '[Satır Arası] '
+              : '';
+      return `${prefix}${item.text}`;
     });
-  });
+    chunks.push([...headerLines, ...bodyLines].join('\n\n'));
+  }
 
-  commitCanvasPage(includePageNumbers ? pdfPageCount + 1 : undefined);
-  pdf.save(`${sanitizeFilename(projectTitle)}.pdf`);
+  const content = chunks.join('\n\n\n');
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  triggerDownload(blob, `${sanitizeFilename(projectTitle)}.txt`);
 }
+
+/**
+ * Sayfa görsellerini tek sayfa için doğrudan görsel, çoklu sayfa için ZIP paketi olarak indirir.
+ */
+export async function exportPagesAsImages(
+  projectTitle: string,
+  pages: BookPage[],
+  activePageId?: string | null,
+): Promise<{ count: number; asZip: boolean }> {
+  const sorted = [...pages].sort((a, b) => a.order - b.order);
+  if (sorted.length === 0) {
+    throw new Error('Dışa aktarılacak sayfa görseli bulunamadı.');
+  }
+
+  const targetPages = activePageId
+    ? sorted.filter((p) => p.id === activePageId)
+    : sorted;
+  const finalPages = targetPages.length > 0 ? targetPages : sorted;
+
+  const baseName = sanitizeFilename(projectTitle);
+
+  if (finalPages.length === 1) {
+    const page = finalPages[0];
+    const ext = page.imageBlob.type === 'image/png' ? 'png' : 'jpg';
+    triggerDownload(page.imageBlob, `${baseName}_sayfa_01.${ext}`);
+    return { count: 1, asZip: false };
+  }
+
+  const zip = new JSZip();
+  finalPages.forEach((page, idx) => {
+    const ext = page.imageBlob.type === 'image/png' ? 'png' : 'jpg';
+    const num = String(idx + 1).padStart(3, '0');
+    zip.file(`${baseName}_sayfa_${num}.${ext}`, page.imageBlob);
+  });
+  const zipBlob = await zip.generateAsync({ type: 'blob' });
+  triggerDownload(zipBlob, `${baseName}_gorseller.zip`);
+  return { count: finalPages.length, asZip: true };
+}
+

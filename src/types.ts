@@ -38,6 +38,8 @@ export interface OcrBlock {
   location?: BlockLocation;
   dir: TextDirection;
   text: string;
+  /** Kullanıcı düzenleme yaptığında ham OCR çıktısını korumak için tutulur. */
+  originalOcrText?: string;
   translation?: string;
   footnoteMarker?: string;
   /** İsteğe bağlı kelime/öbek bazlı kırık mâna eşleştirmeleri. */
@@ -97,6 +99,16 @@ export interface BookPage {
 export interface BookProject {
   id: string;
   title: string;
+  /** İsteğe bağlı kitap kapak görseli (IndexedDB geriye dönük uyumlu). */
+  coverBlob?: Blob;
+  /** İsteğe bağlı klasör adı. */
+  folder?: string;
+  /** İsteğe bağlı kitap etiketleri. */
+  tags?: string[];
+  /** İsteğe bağlı varsayılan okuma modu ve dil çifti. */
+  defaultOcrMode?: OcrMode;
+  defaultSourceLang?: string;
+  defaultTargetLang?: string;
   createdAt: number;
   updatedAt: number;
 }

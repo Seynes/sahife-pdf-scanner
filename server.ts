@@ -224,6 +224,12 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
   app.use(express.json({ limit: JSON_BODY_LIMIT }));
 
   const ocrRateLimit = createRateLimiter('ocr', OCR_RATE_LIMIT_MAX, OCR_RATE_LIMIT_WINDOW_MS);
@@ -503,9 +509,17 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Sahife sunucusu http://0.0.0.0:${PORT} adresinde çalışıyor.`);
   });
+
+  const shutdown = (signal: string) => {
+    console.log(`Sahife sunucusu (${signal}) zarif şekilde kapatılıyor...`);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(1), 10_000).unref?.();
+  };
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer().catch((err) => {

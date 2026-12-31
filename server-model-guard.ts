@@ -140,6 +140,41 @@ function isValidRegion(raw: unknown): raw is ValidRegion {
   );
 }
 
+function isBase64Char(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    (code >= 48 && code <= 57) || // 0-9
+    code === 43 || // +
+    code === 47 || // /
+    code === 61 || // =
+    code === 10 || // \n
+    code === 13 // \r
+  );
+}
+
+function isLikelyValidBase64(input: string): boolean {
+  const len = input.length;
+  if (len === 0) return false;
+  // 34MB'lık dizede ağır regex kullanmadan baş, orta ve son kesitleri doğrula
+  const sample = 256;
+  const checkSlice = (start: number, end: number) => {
+    for (let i = start; i < end; i += 1) {
+      if (!isBase64Char(input.charCodeAt(i))) return false;
+    }
+    return true;
+  };
+  if (len <= sample * 3) {
+    return checkSlice(0, len);
+  }
+  const mid = Math.floor(len / 2) - Math.floor(sample / 2);
+  return (
+    checkSlice(0, sample) &&
+    checkSlice(mid, mid + sample) &&
+    checkSlice(len - sample, len)
+  );
+}
+
 /**
  * `/api/ocr` istek gövdesini sıkı şema kurallarıyla doğrular.
  */
@@ -161,6 +196,9 @@ export function validateOcrRequestBody(
   // Hızlı başlangıç/karakter kontrolü (data URL prefix veya beklenmedik boşluk/kontrol engeli)
   if (imageBase64.startsWith('data:')) {
     return { ok: false, error: 'Görsel verisi ham base64 biçiminde olmalıdır.' };
+  }
+  if (!isLikelyValidBase64(imageBase64)) {
+    return { ok: false, error: 'Görsel verisi geçerli base64 biçiminde değil.' };
   }
 
   const mimeType: ValidMimeType =

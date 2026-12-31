@@ -1,15 +1,20 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { FileText } from 'lucide-react';
+import { BlobUrlLruCache, getDevicePerformanceProfile } from '../lib/perfUtils';
 
 interface BlobImageProps {
   blob: Blob;
   alt: string;
   className?: string;
-  /** `true` ise yalnızca görünür/yakın alandayken Blob URL oluşturulur ve çıkınca hemen serbest bırakılır. */
+  /** `true` ise yalnızca görünür/yakın alandayken Blob URL alınır; uzaklaşınca LRU havuzuna bırakılır. */
   observeVisibility?: boolean;
 }
 
-export function BlobImage({
+const sharedBlobUrlCache = new BlobUrlLruCache(
+  getDevicePerformanceProfile().blobCacheMaxEntries,
+);
+
+function BlobImageInner({
   blob,
   alt,
   className = '',
@@ -46,12 +51,19 @@ export function BlobImage({
       setUrl('');
       return;
     }
+    if (observeVisibility) {
+      const cachedUrl = sharedBlobUrlCache.acquire(blob);
+      setUrl(cachedUrl);
+      return () => {
+        sharedBlobUrlCache.release(blob);
+      };
+    }
     const objUrl = URL.createObjectURL(blob);
     setUrl(objUrl);
     return () => {
       URL.revokeObjectURL(objUrl);
     };
-  }, [blob, isVisible]);
+  }, [blob, isVisible, observeVisibility]);
 
   if (!url) {
     return (
@@ -76,3 +88,5 @@ export function BlobImage({
     />
   );
 }
+
+export const BlobImage = memo(BlobImageInner);

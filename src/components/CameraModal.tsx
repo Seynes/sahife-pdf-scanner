@@ -3,6 +3,7 @@ import {
   Camera,
   Check,
   Crop,
+  FileText,
   Flashlight,
   Grid3X3,
   ImagePlus,
@@ -49,6 +50,7 @@ interface CameraModalProps {
   retakePageNumber?: number;
   onClose: () => void;
   onCapture: (data: CameraCapturePayload) => Promise<string | void> | string | void;
+  onImportPdf?: () => void;
 }
 
 function lerpQuad(prev: QuadPoints, next: QuadPoints, t: number): QuadPoints {
@@ -76,6 +78,7 @@ export function CameraModal({
   retakePageNumber,
   onClose,
   onCapture,
+  onImportPdf,
 }: CameraModalProps) {
   const viewfinderRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -772,7 +775,7 @@ export function CameraModal({
 
       {/* Mode Toggles Bar */}
       {!cameraError && (
-        <div className="bg-[#0F2540] border-b border-white/10 px-3 py-2 space-y-2 shrink-0">
+        <div className="bg-[#10243D] border-b border-white/10 px-3 py-2 space-y-2 shrink-0">
           <div className="flex items-center justify-center gap-2 overflow-x-auto">
             <button
               type="button"
@@ -783,7 +786,7 @@ export function CameraModal({
               }}
               className={`min-h-[36px] px-3 py-1 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
                 autoCapture
-                  ? 'border-teal-400/70 bg-teal-500/20 text-teal-100'
+                  ? 'border-[#35C9B8]/70 bg-[#087F73]/35 text-white'
                   : 'border-white/15 bg-white/5 text-slate-200'
               }`}
             >
@@ -796,7 +799,7 @@ export function CameraModal({
               onClick={() => setAskCornersAfterSnap((v) => !v)}
               className={`min-h-[36px] px-3 py-1 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
                 askCornersAfterSnap
-                  ? 'border-teal-400/70 bg-teal-500/20 text-teal-100'
+                  ? 'border-[#35C9B8]/70 bg-[#087F73]/35 text-white'
                   : 'border-white/15 bg-white/5 text-slate-200'
               }`}
             >
@@ -809,7 +812,7 @@ export function CameraModal({
               onClick={() => setShowToneControls((v) => !v)}
               className={`min-h-[36px] px-3 py-1 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
                 showToneControls || filterPreset !== 'color' || brightness !== 0 || contrast !== 0
-                  ? 'border-teal-400/70 bg-teal-500/20 text-teal-100'
+                  ? 'border-[#35C9B8]/70 bg-[#087F73]/35 text-white'
                   : 'border-white/15 bg-white/5 text-slate-200'
               }`}
               title="Görsel filtre, parlaklık ve kontrast ayarları (OCR'a her zaman filtresiz renkli görüntü gider)"
@@ -829,7 +832,7 @@ export function CameraModal({
                     onClick={() => setFilterPreset(p)}
                     className={`min-h-[34px] px-2 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap ${
                       filterPreset === p
-                        ? 'bg-teal-600 text-white'
+                        ? 'bg-[#087F73] text-white'
                         : 'bg-white/10 text-slate-200 hover:bg-white/15'
                     }`}
                   >
@@ -856,7 +859,7 @@ export function CameraModal({
                     step={5}
                     value={brightness}
                     onChange={(e) => setBrightness(Number(e.target.value))}
-                    className="w-full accent-teal-400"
+                    className="w-full accent-[#35C9B8]"
                   />
                 </label>
                 <label className="space-y-1">
@@ -871,7 +874,7 @@ export function CameraModal({
                     step={5}
                     value={contrast}
                     onChange={(e) => setContrast(Number(e.target.value))}
-                    className="w-full accent-teal-400"
+                    className="w-full accent-[#35C9B8]"
                   />
                 </label>
               </div>
@@ -902,9 +905,9 @@ export function CameraModal({
               className="pointer-events-none absolute inset-0 w-full h-full"
             />
             {isStarting && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/80 gap-3">
-                <RefreshCw className="w-7 h-7 animate-spin text-blue-400" />
-                <p className="text-sm text-slate-300">Arka kamera başlatılıyor...</p>
+              <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#10243D]/85 gap-3">
+                <RefreshCw className="w-7 h-7 animate-spin text-[#35C9B8]" />
+                <p className="text-sm text-slate-200">Arka kamera başlatılıyor...</p>
               </div>
             )}
             {showGrid && !isStarting && (
@@ -919,24 +922,24 @@ export function CameraModal({
               <div className="pointer-events-none absolute inset-0 bg-white/75 transition-opacity duration-150" />
             )}
             {isCapturing && !adjustState.open && (
-              <div className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-xl bg-slate-950/85 border border-white/15 text-xs font-medium text-white flex items-center gap-2">
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-400" />
+              <div className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-xl bg-[#10243D]/90 border border-white/15 text-xs font-medium text-white flex items-center gap-2">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#35C9B8]" />
                 <span>Sayfa düzeltiliyor...</span>
               </div>
             )}
             {samePageLocked && autoCapture && !isCapturing && (
-              <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-xl bg-slate-950/85 border border-white/15 text-xs font-medium text-emerald-300 whitespace-nowrap">
+              <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-xl bg-[#10243D]/90 border border-[#35C9B8]/40 text-xs font-medium text-[#35C9B8] whitespace-nowrap">
                 Sayfa çekildi · Yeni sayfaya geçin
               </div>
             )}
           </>
         ) : (
           <div className="max-w-sm mx-auto px-6 text-center space-y-4">
-            <div className="w-14 h-14 rounded-2xl bg-slate-900 border border-white/10 flex items-center justify-center mx-auto">
-              <Camera className="w-7 h-7 text-slate-300" />
+            <div className="w-14 h-14 rounded-2xl bg-[#10243D] border border-white/10 flex items-center justify-center mx-auto">
+              <Camera className="w-7 h-7 text-[#35C9B8]" />
             </div>
-            <p className="text-sm text-slate-300 leading-relaxed">{cameraError}</p>
-            <div className="flex flex-col sm:flex-row gap-2.5 justify-center">
+            <p className="text-sm text-slate-200 leading-relaxed">{cameraError}</p>
+            <div className="flex flex-col gap-2.5 justify-center">
               <button
                 type="button"
                 onClick={() => void startCamera()}
@@ -947,10 +950,20 @@ export function CameraModal({
               <button
                 type="button"
                 onClick={() => fallbackInputRef.current?.click()}
-                className="min-h-[44px] px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-sm font-medium text-white transition-colors"
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-[#087F73] hover:bg-[#06665C] text-sm font-semibold text-white transition-colors"
               >
-                Sistem Kamerası / Dosya Seç
+                Sistem Kamerası / Görsel Seç
               </button>
+              {onImportPdf && (
+                <button
+                  type="button"
+                  onClick={onImportPdf}
+                  className="min-h-[44px] px-4 py-2 rounded-xl border border-white/20 bg-white/5 hover:bg-white/10 text-sm font-medium text-white flex items-center justify-center gap-2 transition-colors"
+                >
+                  <FileText className="w-4 h-4 text-[#35C9B8]" />
+                  <span>PDF İçe Aktar</span>
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -1006,21 +1019,34 @@ export function CameraModal({
                   {sessionCount}
                 </span>
               </div>
-              <span className="text-[11px] font-medium text-blue-300 group-hover:text-blue-200 leading-tight flex items-center gap-1">
+              <span className="text-[11px] font-medium text-[#35C9B8] group-hover:text-teal-200 leading-tight flex items-center gap-1">
                 <Crop className="w-3.5 h-3.5 shrink-0" />
                 <span>Köşe Düzelt</span>
               </span>
             </button>
           ) : (
-            <button
-              type="button"
-              onClick={() => fallbackInputRef.current?.click()}
-              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 transition-colors"
-              title="Cihaz kamerası veya galeriden seç"
-              aria-label="Cihaz kamerası veya galeriden seç"
-            >
-              <ImagePlus className="w-5 h-5" />
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => fallbackInputRef.current?.click()}
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 transition-colors"
+                title="Cihaz kamerası veya galeriden seç"
+                aria-label="Cihaz kamerası veya galeriden seç"
+              >
+                <ImagePlus className="w-5 h-5" />
+              </button>
+              {onImportPdf && (
+                <button
+                  type="button"
+                  onClick={onImportPdf}
+                  className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-white/10 hover:bg-white/15 text-[#35C9B8] transition-colors"
+                  title="PDF dosyası içe aktar"
+                  aria-label="PDF dosyası içe aktar"
+                >
+                  <FileText className="w-5 h-5" />
+                </button>
+              )}
+            </div>
           )}
         </div>
 
@@ -1036,7 +1062,7 @@ export function CameraModal({
                 cy="38"
                 r={ringRadius}
                 fill="none"
-                stroke="#22C55E"
+                stroke="#35C9B8"
                 strokeWidth="4"
                 strokeDasharray={ringCircumference}
                 strokeDashoffset={ringOffset}
@@ -1060,7 +1086,7 @@ export function CameraModal({
           <button
             type="button"
             onClick={onClose}
-            className="min-h-[44px] px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 text-sm font-semibold text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#087F73] hover:bg-[#06665C] text-sm font-semibold text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
           >
             <Check className="w-4 h-4" />
             <span>Bitti</span>

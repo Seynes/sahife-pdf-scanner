@@ -1,20 +1,32 @@
 @import "tailwindcss";
 
+@theme {
+  --color-sahife-navy: #10243d;
+  --color-sahife-navy-hover: #183457;
+  --color-sahife-teal: #087f73;
+  --color-sahife-teal-hover: #066a60;
+  --color-sahife-aqua: #35c9b8;
+  --color-sahife-canvas: #f4f6f8;
+  --color-sahife-ink: #1e242b;
+  --color-sahife-muted: #52606d;
+}
+
 @layer base {
   :root {
     --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     --font-serif: "Lora", Georgia, serif;
-    --font-arabic: "Amiri", "Noto Naskh Arabic", "Geeza Pro", "Traditional Arabic", "Tahoma", serif;
+    --font-arabic: "Amiri", "Noto Naskh Arabic", "Noto Nastaliq Urdu", "Geeza Pro", "Traditional Arabic", "Tahoma", serif;
     --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 
-    /* Sahife Design Palette: Off-white, Anthracite, Deep Navy, Teal */
-    --surface-canvas: #f5f7f9;
+    /* Sahife Design Identity: #10243D · #087F73 · #35C9B8 · #F4F6F8 */
+    --surface-canvas: #f4f6f8;
     --surface-card: #ffffff;
     --ink-primary: #1e242b;
-    --ink-secondary: #475569;
-    --brand-navy: #0f2540;
-    --brand-teal: #0f766e;
-    --brand-teal-hover: #115e59;
+    --ink-secondary: #52606d;
+    --brand-navy: #10243d;
+    --brand-teal: #087f73;
+    --brand-teal-hover: #066a60;
+    --brand-aqua: #35c9b8;
   }
 
   html {
@@ -22,6 +34,13 @@
     background-color: var(--surface-canvas);
     color: var(--ink-primary);
     -webkit-tap-highlight-color: transparent;
+    overflow-x: clip;
+  }
+
+  body {
+    background-color: var(--surface-canvas);
+    color: var(--ink-primary);
+    overflow-x: clip;
   }
 
   button:focus-visible,
@@ -29,7 +48,7 @@
   input:focus-visible,
   select:focus-visible,
   textarea:focus-visible {
-    outline: 2px solid #0d9488;
+    outline: 2px solid #087f73;
     outline-offset: 2px;
   }
 }
@@ -72,9 +91,46 @@
   animation: toastIn 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+@keyframes sahifePop {
+  0% {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  70% {
+    opacity: 1;
+    transform: scale(1.03);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-sahife-pop {
+  animation: sahifePop 240ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.sahife-press {
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.sahife-press:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .animate-toast-in {
+  .animate-toast-in,
+  .animate-sahife-pop {
     animation: none;
+  }
+  .sahife-press:active:not(:disabled) {
+    transform: none;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
   }
 }
 

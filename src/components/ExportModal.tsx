@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -7,6 +7,7 @@ import {
   Download,
   FileText,
   FileType,
+  Image as ImageIcon,
   Loader2,
   X,
 } from 'lucide-react';
@@ -15,7 +16,13 @@ import {
   buildAlternatingPages,
   type ExportPageLayout,
 } from '../lib/bilingualPages';
-import { exportToDocx, exportToEpub, exportToPdf } from '../lib/exporters';
+import {
+  exportPagesAsImages,
+  exportToDocx,
+  exportToEpub,
+  exportToPdf,
+  exportToText,
+} from '../lib/exporters';
 import {
   buildExportPrecheckSummary,
   buildLibraryJson,
@@ -29,9 +36,25 @@ import {
   type SupportedLanguage,
 } from '../lib/languages';
 import { PAGE_QUALITY_LABELS } from '../lib/pageQuality';
+import {
+  parsePageRangeSelection,
+  type PdfExportMode,
+  type PdfImageQuality,
+  type PdfMarginPreset,
+  type PdfPageSize,
+  type PdfProgressInfo,
+  type PdfRenderStrategy,
+} from '../lib/pdfEngine';
+import { isAbortError } from '../lib/errors';
 import type { BookPage, ExportContentMode, ExportFormat } from '../types';
 
-type ExtendedExportOption = ExportFormat | 'json';
+type ExtendedExportOption = ExportFormat | 'txt' | 'images' | 'json';
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 interface ExportModalProps {
   isOpen: boolean;
@@ -65,7 +88,49 @@ export function ExportModal({
   const [includeFallbackForMissing, setIncludeFallbackForMissing] = useState(true);
   const [includePageNumbers, setIncludePageNumbers] = useState(true);
   const [isExporting, setIsExporting] = useState(false);
+  const [exportDoneLabel, setExportDoneLabel] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Professional PDF Engine State
+  const [pdfMode, setPdfMode] = useState<PdfExportMode>('ocr_text');
+  const [pdfPageSize, setPdfPageSize] = useState<PdfPageSize>('a4');
+  const [pdfMargin, setPdfMargin] = useState<PdfMarginPreset>('normal');
+  const [pdfQuality, setPdfQuality] = useState<PdfImageQuality>('balanced');
+  const [pdfStrategy, setPdfStrategy] = useState<PdfRenderStrategy>('hybrid_searchable');
+  const [pdfShowHeader, setPdfShowHeader] = useState(false);
+  const [pdfHeaderText, setPdfHeaderText] = useState('');
+  const [pdfShowFooter, setPdfShowFooter] = useState(false);
+  const [pdfFooterText, setPdfFooterText] = useState('');
+  const [pdfSelectionScope, setPdfSelectionScope] = useState<'all' | 'selected'>('all');
+  const [pdfRangeInput, setPdfRangeInput] = useState('');
+  const [pdfProgress, setPdfProgress] = useState<PdfProgressInfo | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (!isOpen && abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+  }, [isOpen]);
+
+  const sortedPages = useMemo(
+    () => [...pages].sort((a, b) => a.order - b.order),
+    [pages],
+  );
+
+  const selectedPdfPageResult = useMemo(() => {
+    if (pdfSelectionScope === 'all') {
+      return { ok: true, ids: undefined as string[] | undefined, count: sortedPages.length, error: undefined as string | undefined };
+    }
+    const parsed = parsePageRangeSelection(pdfRangeInput, sortedPages.length);
+    if (!parsed.ok) {
+      return { ok: false, ids: [] as string[], count: 0, error: parsed.error };
+    }
+    const ids = parsed.pageNumbers
+      .map((num) => sortedPages[num - 1]?.id)
+      .filter((id): id is string => Boolean(id));
+    return { ok: true, ids, count: ids.length, error: undefined };
+  }, [pdfSelectionScope, pdfRangeInput, sortedPages]);
 
   const stats = useMemo(() => {
     const readyPages = pages.filter((p) => p.blocks.length > 0);
@@ -105,12 +170,38 @@ export function ExportModal({
   const tgtMeta = getLanguageMeta(targetLang);
   const pairLabel = buildLanguagePairLabel(sourceLang, targetLang);
 
-  const isDocExport = selected === 'pdf' || selected === 'docx' || selected === 'epub';
-  const canExport = selected === 'json' ? pages.length > 0 : stats.readyPages.length > 0;
+  const isDocExport =
+    selected === 'docx' || selected === 'epub' || selected === 'txt';
+  const isPdfSelected = selected === 'pdf';
+  const canExport =
+    selected === 'json' || selected === 'images'
+      ? pages.length > 0
+      : isPdfSelected
+        ? pdfMode === 'original_image' || pdfMode === 'image_and_text'
+          ? pages.length > 0 && selectedPdfPageResult.ok
+          : stats.readyPages.length > 0 && selectedPdfPageResult.ok
+        : stats.readyPages.length > 0;
+
+  const handleCancelExport = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+  };
+
+  const handleCloseModal = () => {
+    handleCancelExport();
+    setPdfProgress(null);
+    onClose();
+  };
 
   const handleExport = async () => {
     if (!canExport) {
-      setError('Dışa aktarılacak çözümlenmiş sayfa bulunamadı. Önce OCR işlemini başlatın.');
+      setError(
+        isPdfSelected && !selectedPdfPageResult.ok
+          ? selectedPdfPageResult.error || 'Geçerli bir sayfa aralığı girin.'
+          : 'Dışa aktarılacak içerik bulunamadı. Önce sayfa ekleyin veya OCR işlemini başlatın.',
+      );
       return;
     }
 
@@ -123,28 +214,91 @@ export function ExportModal({
     const exportOpts = { includeFallbackForMissing, sourceLang, targetLang };
 
     setError(null);
+    setExportDoneLabel(null);
+    setPdfProgress(null);
     setIsExporting(true);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     try {
+      let doneMsg = '';
       if (selected === 'docx') {
         await exportToDocx(projectTitle, pages, mode, includePageNumbers, effectiveLayout, exportOpts);
-        onNotify?.('success', `${projectTitle}.docx indirildi.`);
+        doneMsg = `${projectTitle}.docx indirildi.`;
       } else if (selected === 'epub') {
         await exportToEpub(projectTitle, pages, mode, includePageNumbers, effectiveLayout, exportOpts);
-        onNotify?.('success', `${projectTitle}.epub indirildi.`);
+        doneMsg = `${projectTitle}.epub indirildi.`;
       } else if (selected === 'pdf') {
-        await exportToPdf(projectTitle, pages, mode, includePageNumbers, effectiveLayout, exportOpts);
-        onNotify?.('success', `${projectTitle}.pdf indirildi.`);
+        const result = await exportToPdf(
+          projectTitle,
+          pages,
+          pdfMode === 'alternating'
+            ? 'alternating'
+            : pdfMode === 'bilingual'
+              ? 'bilingual'
+              : pdfMode === 'translation'
+                ? 'translation'
+                : 'original',
+          includePageNumbers,
+          pdfMode === 'alternating'
+            ? 'alternating-ar-tr'
+            : pdfMode === 'bilingual'
+              ? 'bilingual-inline'
+              : 'single',
+          exportOpts,
+          {
+            exportMode: pdfMode,
+            pageSize: pdfPageSize,
+            marginPreset: pdfMargin,
+            imageQuality: pdfQuality,
+            renderStrategy: pdfStrategy,
+            selectedPageIds: selectedPdfPageResult.ids,
+            headerFooter: {
+              showHeader: pdfShowHeader,
+              headerText: pdfHeaderText,
+              showFooter: pdfShowFooter,
+              footerText: pdfFooterText,
+              includePageNumbers,
+            },
+            signal: controller.signal,
+            onProgress: (info) => setPdfProgress(info),
+            verifyAfterBuild: true,
+          },
+        );
+        doneMsg = `${result.pageCount} sayfalık PDF doğrulandı ve indirildi (${formatByteSize(result.byteLength)}).`;
+      } else if (selected === 'txt') {
+        exportToText(projectTitle, pages, mode, includePageNumbers, effectiveLayout, exportOpts);
+        doneMsg = `${projectTitle}.txt indirildi.`;
+      } else if (selected === 'images') {
+        const res = await exportPagesAsImages(projectTitle, pages);
+        doneMsg = res.asZip
+          ? `${res.count} sayfa görseli ZIP olarak indirildi.`
+          : 'Sayfa görseli indirildi.';
       } else if (selected === 'json') {
         exportLibraryJson(projectTitle, pages, sourceLang, bookId);
-        onNotify?.('success', `${projectTitle}.sahife.json indirildi.`);
+        doneMsg = `${projectTitle}.sahife.json indirildi.`;
       }
-      onClose();
+      setExportDoneLabel(doneMsg);
+      onNotify?.('success', doneMsg);
+      window.setTimeout(() => {
+        setExportDoneLabel(null);
+        setPdfProgress(null);
+        onClose();
+      }, 650);
     } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Dışa aktarma sırasında bir hata oluştu.';
-      setError(msg);
-      onNotify?.('error', msg);
+      if (isAbortError(err)) {
+        const msg = 'PDF dışa aktarma işlemi iptal edildi. Kaynak sayfalar korundu.';
+        setError(msg);
+        onNotify?.('info', msg);
+      } else {
+        const msg =
+          err instanceof Error ? err.message : 'Dışa aktarma sırasında bir hata oluştu.';
+        setError(msg);
+        onNotify?.('error', msg);
+      }
     } finally {
+      abortControllerRef.current = null;
       setIsExporting(false);
     }
   };
@@ -167,13 +321,15 @@ export function ExportModal({
     { id: 'pdf', label: 'PDF', sub: 'Baskı ve RTL uyumlu A4', icon: FileType },
     { id: 'docx', label: 'DOCX', sub: 'Düzenlenebilir Word', icon: FileText },
     { id: 'epub', label: 'EPUB', sub: 'E-Kitap (RTL/LTR)', icon: BookOpen },
+    { id: 'txt', label: 'Metin', sub: 'Düz UTF-8 (.txt)', icon: FileText },
+    { id: 'images', label: 'Görsel', sub: pages.length > 1 ? `${pages.length} sayfa (ZIP)` : 'Tek sayfa görseli', icon: ImageIcon },
     { id: 'json', label: 'JSON', sub: 'sahife-library-v1', icon: Braces },
   ];
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-[#0F2540]/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
-      onClick={onClose}
+      className="fixed inset-0 z-50 bg-[#10243D]/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      onClick={handleCloseModal}
     >
       <div
         className="w-full sm:max-w-2xl bg-white rounded-t-3xl sm:rounded-2xl border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[92vh]"
@@ -193,7 +349,7 @@ export function ExportModal({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleCloseModal}
             className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors"
             aria-label="Kapat"
           >
@@ -246,12 +402,12 @@ export function ExportModal({
             )}
           </div>
 
-          {/* 4 Export Formats */}
+          {/* 6 Export Formats */}
           <div className="space-y-2">
-            <label className="block text-xs font-semibold text-slate-700">
+            <label className="block text-xs font-semibold text-[#10243D]">
               Dışa Aktarma Biçimi
             </label>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
               {options.map((opt) => {
                 const Icon = opt.icon;
                 const active = selected === opt.id;
@@ -262,23 +418,24 @@ export function ExportModal({
                     onClick={() => {
                       setSelected(opt.id);
                       setError(null);
+                      setExportDoneLabel(null);
                     }}
-                    className={`min-h-[80px] p-3 rounded-xl border text-left transition-colors flex flex-col justify-between ${
+                    className={`sahife-press min-h-[76px] p-3 rounded-xl border text-left flex flex-col justify-between ${
                       active
-                        ? 'border-teal-700 bg-teal-50/70 text-[#0F2540]'
-                        : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'
+                        ? 'border-[#087F73] bg-[#087F73]/[0.07] text-[#10243D]'
+                        : 'border-slate-200 bg-white text-[#1E242B] hover:border-slate-300'
                     }`}
                   >
                     <Icon
                       className={`w-5 h-5 ${
-                        active ? 'text-teal-700' : 'text-slate-400'
+                        active ? 'text-[#087F73]' : 'text-[#52606D]'
                       }`}
                     />
                     <div className="mt-2 min-w-0">
                       <div className="text-xs font-semibold leading-tight">
                         {opt.label}
                       </div>
-                      <div className="text-[11px] text-slate-500 mt-0.5 leading-tight">
+                      <div className="text-[11px] text-[#52606D] mt-0.5 leading-tight">
                         {opt.sub}
                       </div>
                     </div>
@@ -288,7 +445,221 @@ export function ExportModal({
             </div>
           </div>
 
-          {/* Document Content Mode (PDF / DOCX / EPUB) */}
+          {/* Professional PDF Document Engine Panel */}
+          {isPdfSelected && (
+            <div className="space-y-4">
+              <div className="space-y-2">
+                <label className="block text-xs font-semibold text-[#10243D]">
+                  PDF Dışa Aktarma Modu
+                </label>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {[
+                    { id: 'original_image' as const, title: 'Orijinal Görüntü', desc: 'Ham taranmış sayfalar' },
+                    { id: 'ocr_text' as const, title: 'OCR Metni', desc: 'Asıl metin + RTL/hareke' },
+                    { id: 'translation' as const, title: `${tgtMeta.label} Tercüme`, desc: `${stats.translatedPages.length} çevrilmiş sayfa` },
+                    { id: 'bilingual' as const, title: 'Arapça + Türkçe', desc: 'Blok altında birlikte' },
+                    { id: 'alternating' as const, title: 'Arka Arka', desc: `Önce ${srcMeta.shortLabel}, sonra ${tgtMeta.shortLabel}` },
+                    { id: 'image_and_text' as const, title: 'Görüntü + Metin', desc: 'Tarama + seçilebilir metin' },
+                  ].map((item) => {
+                    const active = pdfMode === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setPdfMode(item.id);
+                          setError(null);
+                        }}
+                        className={`sahife-press p-2.5 rounded-xl border text-left transition-colors ${
+                          active
+                            ? 'border-[#087F73] bg-[#087F73]/[0.07]'
+                            : 'border-slate-200 bg-white hover:border-slate-300'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold text-[#10243D] leading-tight">
+                          {item.title}
+                        </div>
+                        <div className="text-[11px] text-[#52606D] mt-0.5 leading-tight">
+                          {item.desc}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-[#10243D]">Sayfa Boyutu</span>
+                  <select
+                    value={pdfPageSize}
+                    onChange={(e) => setPdfPageSize(e.target.value as PdfPageSize)}
+                    className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-[#087F73]"
+                  >
+                    <option value="a4">A4 (210 × 297 mm)</option>
+                    <option value="a5">A5 (148 × 210 mm)</option>
+                    <option value="letter">Letter (216 × 279 mm)</option>
+                    <option value="original">Özgün Sayfa Boyutu</option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-[#10243D]">Kenar Boşluğu</span>
+                  <select
+                    value={pdfMargin}
+                    onChange={(e) => setPdfMargin(e.target.value as PdfMarginPreset)}
+                    className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-[#087F73]"
+                  >
+                    <option value="narrow">Dar (10 mm)</option>
+                    <option value="normal">Normal (18 mm)</option>
+                    <option value="wide">Geniş (26 mm)</option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-[#10243D]">Görüntü Kalitesi / Boyut</span>
+                  <select
+                    value={pdfQuality}
+                    onChange={(e) => setPdfQuality(e.target.value as PdfImageQuality)}
+                    className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-[#087F73]"
+                  >
+                    <option value="high">Yüksek (arşiv / baskı)</option>
+                    <option value="balanced">Dengeli (önerilen)</option>
+                    <option value="compact">Kompakt (küçük dosya)</option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-[#10243D]">PDF Metin Motoru</span>
+                  <select
+                    value={pdfStrategy}
+                    onChange={(e) => setPdfStrategy(e.target.value as PdfRenderStrategy)}
+                    className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-[#087F73]"
+                  >
+                    <option value="hybrid_searchable">Karma (Seçilebilir + Tam Hareke)</option>
+                    <option value="vector_text">Metin Tabanlı (Gömülü Font)</option>
+                    <option value="image_only">Görsel PDF (Hızlı / Kompakt)</option>
+                  </select>
+                </label>
+              </div>
+
+              {/* Selected Pages Range */}
+              <div className="p-3 rounded-xl border border-slate-200 bg-[#F4F6F8]/60 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#10243D]">Sayfa Seçimi</span>
+                  <div className="flex items-center gap-1 bg-white p-0.5 rounded-lg border border-slate-200">
+                    <button
+                      type="button"
+                      onClick={() => setPdfSelectionScope('all')}
+                      className={`px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors ${
+                        pdfSelectionScope === 'all'
+                          ? 'bg-[#10243D] text-white'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      Tümü ({sortedPages.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPdfSelectionScope('selected');
+                        if (!pdfRangeInput.trim() && sortedPages.length > 0) {
+                          setPdfRangeInput(
+                            sortedPages.length === 1 ? '1' : `1-${Math.min(3, sortedPages.length)}`,
+                          );
+                        }
+                      }}
+                      className={`px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors ${
+                        pdfSelectionScope === 'selected'
+                          ? 'bg-[#10243D] text-white'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      Seçilen Sayfalar
+                    </button>
+                  </div>
+                </div>
+                {pdfSelectionScope === 'selected' && (
+                  <div className="space-y-1">
+                    <input
+                      type="text"
+                      value={pdfRangeInput}
+                      onChange={(e) => setPdfRangeInput(e.target.value)}
+                      placeholder={`Örnek: 1-${Math.min(3, sortedPages.length || 1)}, ${Math.min(5, sortedPages.length || 1)}`}
+                      className="w-full min-h-[38px] px-3 rounded-lg border border-slate-200 bg-white text-xs font-tabular text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-[#087F73]"
+                    />
+                    {selectedPdfPageResult.ok ? (
+                      <p className="text-[11px] text-[#087F73] font-tabular">
+                        {selectedPdfPageResult.count} sayfa seçildi.
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-red-700">
+                        {selectedPdfPageResult.error}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Header, Footer & Page Numbers */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={includePageNumbers}
+                      onChange={(e) => setIncludePageNumbers(e.target.checked)}
+                      className="w-4 h-4 accent-[#087F73] rounded"
+                    />
+                    <span>Sayfa numaraları</span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={pdfShowHeader}
+                      onChange={(e) => setPdfShowHeader(e.target.checked)}
+                      className="w-4 h-4 accent-[#087F73] rounded"
+                    />
+                    <span>Üstbilgi</span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={pdfShowFooter}
+                      onChange={(e) => setPdfShowFooter(e.target.checked)}
+                      className="w-4 h-4 accent-[#087F73] rounded"
+                    />
+                    <span>Altbilgi</span>
+                  </label>
+                </div>
+
+                {(pdfShowHeader || pdfShowFooter) && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {pdfShowHeader && (
+                      <input
+                        type="text"
+                        value={pdfHeaderText}
+                        onChange={(e) => setPdfHeaderText(e.target.value)}
+                        placeholder={`Üstbilgi (boşsa: ${projectTitle})`}
+                        className="min-h-[38px] px-3 rounded-lg border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-[#087F73]"
+                      />
+                    )}
+                    {pdfShowFooter && (
+                      <input
+                        type="text"
+                        value={pdfFooterText}
+                        onChange={(e) => setPdfFooterText(e.target.value)}
+                        placeholder="Altbilgi metni (isteğe bağlı)"
+                        className="min-h-[38px] px-3 rounded-lg border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-[#087F73]"
+                      />
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Document Content Mode (DOCX / EPUB / TXT) */}
           {isDocExport && (
             <div className="space-y-2.5">
               {/* Single-row Kaynak -> Hedef Alternating Switch */}
@@ -525,6 +896,30 @@ export function ExportModal({
                 )}
               </div>
 
+          {isExporting && isPdfSelected && pdfProgress && (
+            <div className="p-3 rounded-xl bg-[#F4F6F8] border border-slate-200 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-[#10243D]">{pdfProgress.message}</span>
+                <span className="font-tabular font-semibold text-[#087F73]">
+                  %{pdfProgress.percent}
+                </span>
+              </div>
+              <div className="h-2 rounded-full bg-slate-200 overflow-hidden">
+                <div
+                  className="h-full bg-[#087F73] transition-[width] duration-200"
+                  style={{ width: `${pdfProgress.percent}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {exportDoneLabel && (
+            <div className="animate-sahife-pop p-3 rounded-xl bg-[#087F73]/10 border border-[#087F73]/25 text-xs font-medium text-[#10243D] flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-[#087F73] shrink-0" />
+              <span>{exportDoneLabel}</span>
+            </div>
+          )}
+
           {error && (
             <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
               {error}
@@ -533,25 +928,40 @@ export function ExportModal({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-4 border-t border-slate-100 bg-slate-50 flex items-center justify-end gap-2.5 pb-safe shrink-0">
-          <button
-            type="button"
-            onClick={onClose}
-            className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
-          >
-            Vazgeç
-          </button>
+        <div className="px-5 py-4 border-t border-slate-100 bg-[#F4F6F8] flex items-center justify-end gap-2.5 pb-safe shrink-0">
+          {isExporting && isPdfSelected ? (
+            <button
+              type="button"
+              onClick={handleCancelExport}
+              className="sahife-press min-h-[44px] px-4 py-2 rounded-xl border border-red-200 bg-white text-xs font-semibold text-red-700 hover:bg-red-50"
+            >
+              İptal Et
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleCloseModal}
+              className="sahife-press min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-[#1E242B] hover:bg-slate-50"
+            >
+              Vazgeç
+            </button>
+          )}
 
           <button
             type="button"
             disabled={isExporting || !canExport}
             onClick={() => void handleExport()}
-            className="min-h-[44px] px-5 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-xs font-semibold text-white flex items-center gap-2 transition-colors whitespace-nowrap"
+            className="sahife-press min-h-[44px] px-5 py-2 rounded-xl bg-[#087F73] hover:bg-[#06665C] disabled:opacity-50 text-xs font-semibold text-white flex items-center gap-2 whitespace-nowrap"
           >
             {isExporting ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
-                <span>Hazırlanıyor...</span>
+                <span>{isPdfSelected && pdfProgress ? `%${pdfProgress.percent}` : 'Hazırlanıyor...'}</span>
+              </>
+            ) : exportDoneLabel ? (
+              <>
+                <CheckCircle2 className="w-4 h-4 text-[#35C9B8]" />
+                <span>Tamamlandı</span>
               </>
             ) : (
               <>
@@ -559,7 +969,13 @@ export function ExportModal({
                 <span>
                   {selected === 'json'
                     ? 'JSON İndir'
-                    : `${selected.toUpperCase()} İndir`}
+                    : selected === 'txt'
+                      ? 'Metin İndir (.txt)'
+                      : selected === 'images'
+                        ? pages.length > 1
+                          ? 'Görselleri İndir (ZIP)'
+                          : 'Görseli İndir'
+                        : `${selected.toUpperCase()} İndir`}
                 </span>
               </>
             )}

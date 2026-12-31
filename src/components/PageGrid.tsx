@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -17,6 +17,10 @@ import {
   Trash2,
 } from 'lucide-react';
 import { getPageQualityFlags, PAGE_QUALITY_LABELS } from '../lib/pageQuality';
+import {
+  computeVirtualWindow,
+  getDevicePerformanceProfile,
+} from '../lib/perfUtils';
 import type { BookPage } from '../types';
 import { BlobImage } from './BlobImage';
 
@@ -42,7 +46,18 @@ function getLanguageLabel(lang?: BookPage['detectedLanguage']): string | null {
   return null;
 }
 
-export function PageGrid({
+function getGridColumnCount(width: number): number {
+  if (width >= 1280) return 5;
+  if (width >= 1024) return 4;
+  if (width >= 768) return 3;
+  if (width >= 640) return 2;
+  return 1;
+}
+
+const VIRTUALIZE_THRESHOLD = 60;
+const ESTIMATED_CARD_ROW_HEIGHT = 430;
+
+function PageGridInner({
   pages,
   onOpenCamera,
   onOpenFileUpload,
@@ -64,6 +79,39 @@ export function PageGrid({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
+  const [visibleCount, setVisibleCount] = useState(40);
+  const gridContainerRef = useRef<HTMLDivElement | null>(null);
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1024,
+  );
+  const [scrollState, setScrollState] = useState({ scrollTop: 0, viewportHeight: 900 });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let rafId: number | null = null;
+    const updateScroll = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        const containerTop = gridContainerRef.current
+          ? gridContainerRef.current.getBoundingClientRect().top + window.scrollY
+          : 0;
+        setViewportWidth(window.innerWidth);
+        setScrollState({
+          scrollTop: Math.max(0, window.scrollY - containerTop),
+          viewportHeight: window.innerHeight || 900,
+        });
+      });
+    };
+    updateScroll();
+    window.addEventListener('scroll', updateScroll, { passive: true });
+    window.addEventListener('resize', updateScroll, { passive: true });
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('scroll', updateScroll);
+      window.removeEventListener('resize', updateScroll);
+    };
+  }, [displayMode, statusFilter]);
 
   const enrichedPages = useMemo(
     () =>
@@ -109,6 +157,33 @@ export function PageGrid({
     [enrichedPages],
   );
 
+  const shouldVirtualizeGrid =
+    displayMode === 'grid' && visiblePages.length > VIRTUALIZE_THRESHOLD;
+  const gridColumns = getGridColumnCount(viewportWidth);
+  const overscanRows = getDevicePerformanceProfile({ viewportWidth }).virtualOverscanRows;
+
+  const virtualWindow = useMemo(() => {
+    if (!shouldVirtualizeGrid) return null;
+    return computeVirtualWindow({
+      totalItems: visiblePages.length,
+      scrollTop: scrollState.scrollTop,
+      viewportHeight: scrollState.viewportHeight,
+      rowHeight: ESTIMATED_CARD_ROW_HEIGHT,
+      columns: gridColumns,
+      overscanRows,
+    });
+  }, [shouldVirtualizeGrid, visiblePages.length, scrollState, gridColumns, overscanRows]);
+
+  const displayedPages = useMemo(() => {
+    if (virtualWindow) {
+      return visiblePages.slice(virtualWindow.startIndex, virtualWindow.endIndex);
+    }
+    return visiblePages.slice(0, visibleCount);
+  }, [visiblePages, visibleCount, virtualWindow]);
+  const remainingPages = virtualWindow
+    ? 0
+    : Math.max(0, visiblePages.length - displayedPages.length);
+
   const toggleSelect = (id: string) => {
     setSelectedIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
@@ -118,7 +193,7 @@ export function PageGrid({
   if (pages.length === 0) {
     return (
       <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-10 text-center max-w-2xl mx-auto mt-4">
-        <div className="w-14 h-14 rounded-2xl bg-teal-50 text-teal-700 flex items-center justify-center mx-auto">
+        <div className="w-14 h-14 rounded-2xl bg-teal-50 text-[#087F73] flex items-center justify-center mx-auto">
           <Camera className="w-7 h-7" />
         </div>
         <h2 className="mt-4 text-xl font-semibold text-slate-900 text-balance">
@@ -133,7 +208,7 @@ export function PageGrid({
           <button
             type="button"
             onClick={onOpenCamera}
-            className="min-h-[48px] px-5 py-3 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+            className="min-h-[48px] px-5 py-3 rounded-xl bg-[#087F73] hover:bg-[#06665C] text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
           >
             <Camera className="w-4 h-4" />
             <span>Kamerayla Tara</span>
@@ -143,26 +218,26 @@ export function PageGrid({
             onClick={onOpenFileUpload}
             className="min-h-[48px] px-5 py-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
           >
-            <FileUp className="w-4 h-4 text-teal-700" />
+            <FileUp className="w-4 h-4 text-[#087F73]" />
             <span>Fotoğraf / PDF Yükle</span>
           </button>
         </div>
 
         <div className="mt-8 pt-6 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-3 gap-4 text-left">
           <div>
-            <div className="text-xs font-semibold text-[#0F2540]">Paralel OCR</div>
+            <div className="text-xs font-semibold text-[#10243D]">Paralel OCR</div>
             <p className="text-xs text-slate-500 mt-1">
               Aynı anda 4 sayfaya kadar hızlı işleme ve canlı sonuç akışı.
             </p>
           </div>
           <div>
-            <div className="text-xs font-semibold text-[#0F2540]">Birebir Yapı</div>
+            <div className="text-xs font-semibold text-[#10243D]">Birebir Yapı</div>
             <p className="text-xs text-slate-500 mt-1">
               Başlık, paragraf, haşiye, satır arası not, dipnot ve RTL Arapça desteği.
             </p>
           </div>
           <div>
-            <div className="text-xs font-semibold text-[#0F2540]">Cihazda Kayıt</div>
+            <div className="text-xs font-semibold text-[#10243D]">Cihazda Kayıt</div>
             <p className="text-xs text-slate-500 mt-1">
               Sayfalar otomatik saklanır; PDF, DOCX, EPUB, JSON ve Dewarp desteklenir.
             </p>
@@ -209,7 +284,7 @@ export function PageGrid({
               }}
               className={`min-h-[38px] px-3 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                 selectMode
-                  ? 'border-teal-700 bg-teal-50 text-teal-800'
+                  ? 'border-[#087F73] bg-teal-50 text-teal-800'
                   : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
               }`}
             >
@@ -247,7 +322,7 @@ export function PageGrid({
 
       {/* Batch Action Bar */}
       {selectMode && (
-        <div className="bg-[#0F2540] text-white rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="bg-[#10243D] text-white rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-3 text-xs font-medium font-tabular">
             <span>{selectedIds.length} sayfa seçildi</span>
             <button
@@ -313,8 +388,12 @@ export function PageGrid({
           </button>
         </div>
       ) : displayMode === 'grid' ? (
+        <div className="space-y-4" ref={gridContainerRef}>
+          {virtualWindow && virtualWindow.topSpacerPx > 0 && (
+            <div style={{ height: virtualWindow.topSpacerPx }} aria-hidden="true" />
+          )}
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
-          {visiblePages.map(
+          {displayedPages.map(
             ({
               page,
               originalIndex: index,
@@ -358,9 +437,9 @@ export function PageGrid({
                     setDragIndex(null);
                     setDragOverIndex(null);
                   }}
-                  className={`bg-white border rounded-2xl overflow-hidden flex flex-col transition-all ${
+                  className={`bg-white border rounded-2xl overflow-hidden flex flex-col transition-all [content-visibility:auto] ${
                     isSelected
-                      ? 'border-teal-700 ring-2 ring-teal-700/20'
+                      ? 'border-[#087F73] ring-2 ring-teal-700/20'
                       : isDragTarget
                         ? 'border-teal-600 ring-2 ring-teal-600/20'
                         : 'border-slate-200 hover:border-slate-300'
@@ -380,7 +459,7 @@ export function PageGrid({
                       alt={`Sayfa ${index + 1}`}
                       className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
                     />
-                    <div className="absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-[#0F2540]/80 via-[#0F2540]/30 to-transparent pointer-events-none" />
+                    <div className="absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-[#10243D]/80 via-[#10243D]/30 to-transparent pointer-events-none" />
                     <div className="absolute bottom-2.5 left-3 right-3 flex items-center justify-between text-white">
                       <span className="text-xs font-semibold font-tabular">
                         Sayfa {index + 1}
@@ -413,19 +492,19 @@ export function PageGrid({
                           </span>
                         )}
                         {page.status === 'queued' && (
-                          <span className="inline-flex items-center gap-1 text-[#0F2540] font-medium">
+                          <span className="inline-flex items-center gap-1 text-[#10243D] font-medium">
                             <Clock className="w-3.5 h-3.5" />
                             Sırada
                           </span>
                         )}
                         {page.status === 'processing' && (
-                          <span className="inline-flex items-center gap-1 text-teal-700 font-medium">
+                          <span className="inline-flex items-center gap-1 text-[#087F73] font-medium">
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
                             Okunuyor...
                           </span>
                         )}
                         {page.status === 'done' && (
-                          <span className="inline-flex items-center gap-1 text-teal-700 font-medium">
+                          <span className="inline-flex items-center gap-1 text-[#087F73] font-medium">
                             <CheckCircle2 className="w-3.5 h-3.5" />
                             Okundu
                           </span>
@@ -505,12 +584,12 @@ export function PageGrid({
                             </span>
                           )}
                           {hasUncertain && (
-                            <span className="text-[#0F2540] font-medium">
+                            <span className="text-[#10243D] font-medium">
                               [?şüpheli]
                             </span>
                           )}
                           {hasTranslation && (
-                            <span className="text-teal-700 font-medium">
+                            <span className="text-[#087F73] font-medium">
                               Çeviri hazır
                             </span>
                           )}
@@ -525,7 +604,7 @@ export function PageGrid({
                           type="button"
                           disabled={index === 0}
                           onClick={() => onMovePage(index, index - 1)}
-                          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-25 transition-colors"
+                          className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-[#52606D] hover:text-[#10243D] hover:bg-[#F4F6F8] disabled:opacity-25 transition-colors"
                           title="Önceki sıraya taşı"
                           aria-label={`Sayfa ${index + 1} geri taşı`}
                         >
@@ -535,7 +614,7 @@ export function PageGrid({
                           type="button"
                           disabled={index === pages.length - 1}
                           onClick={() => onMovePage(index, index + 1)}
-                          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-25 transition-colors"
+                          className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-[#52606D] hover:text-[#10243D] hover:bg-[#F4F6F8] disabled:opacity-25 transition-colors"
                           title="Sonraki sıraya taşı"
                           aria-label={`Sayfa ${index + 1} ileri taşı`}
                         >
@@ -547,7 +626,7 @@ export function PageGrid({
                         <button
                           type="button"
                           onClick={() => onRotatePage(page.id)}
-                          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors"
+                          className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-[#52606D] hover:text-[#10243D] hover:bg-[#F4F6F8] transition-colors"
                           title="90° döndür"
                           aria-label={`Sayfa ${index + 1} döndür`}
                         >
@@ -556,7 +635,7 @@ export function PageGrid({
                         <button
                           type="button"
                           onClick={() => onRetakePage(page.id)}
-                          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:text-teal-700 hover:bg-teal-50 transition-colors"
+                          className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-[#52606D] hover:text-[#087F73] hover:bg-[#087F73]/10 transition-colors"
                           title="Yeniden çek"
                           aria-label={`Sayfa ${index + 1} yeniden çek`}
                         >
@@ -565,7 +644,7 @@ export function PageGrid({
                         <button
                           type="button"
                           onClick={() => onDeletePage(page.id)}
-                          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors"
+                          className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-[#52606D] hover:text-red-600 hover:bg-red-50 transition-colors"
                           title="Sayfayı sil"
                           aria-label={`Sayfa ${index + 1} sil`}
                         >
@@ -579,10 +658,32 @@ export function PageGrid({
             },
           )}
         </div>
+        {virtualWindow && virtualWindow.bottomSpacerPx > 0 && (
+          <div style={{ height: virtualWindow.bottomSpacerPx }} aria-hidden="true" />
+        )}
+        {remainingPages > 0 && (
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setVisibleCount((c) => c + 40)}
+              className="min-h-[42px] px-4 rounded-xl border border-slate-200 bg-white hover:bg-[#F4F6F8] text-xs font-semibold text-[#10243D] font-tabular"
+            >
+              Daha Fazla Göster ({remainingPages} kaldı)
+            </button>
+            <button
+              type="button"
+              onClick={() => setVisibleCount(visiblePages.length)}
+              className="min-h-[42px] px-4 rounded-xl text-xs font-semibold text-[#087F73] hover:bg-[#087F73]/10"
+            >
+              Tümünü Göster
+            </button>
+          </div>
+        )}
+        </div>
       ) : (
         /* Live Text Stream View */
         <div className="space-y-4">
-          {visiblePages.map(({ page, originalIndex: index, qualityFlags }) => {
+          {displayedPages.map(({ page, originalIndex: index, qualityFlags }) => {
             const bodyBlocks = page.blocks.filter((b) => b.type !== 'footnote');
             const footnotes = page.blocks.filter((b) => b.type === 'footnote');
 
@@ -635,9 +736,9 @@ export function PageGrid({
                         className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition-colors disabled:opacity-50"
                       >
                         {page.translating ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-700" />
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#087F73]" />
                         ) : (
-                          <Languages className="w-3.5 h-3.5 text-teal-700" />
+                          <Languages className="w-3.5 h-3.5 text-[#087F73]" />
                         )}
                         <span>Türkçeye Çevir</span>
                       </button>
@@ -654,7 +755,7 @@ export function PageGrid({
                     <button
                       type="button"
                       onClick={() => onSelectPage(page.id)}
-                      className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#0F2540] hover:bg-[#163459] text-xs font-semibold text-white transition-colors"
+                      className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#10243D] hover:bg-[#163459] text-xs font-semibold text-white transition-colors"
                     >
                       Yan Yana Düzenle
                     </button>
@@ -662,9 +763,9 @@ export function PageGrid({
                 </div>
 
                 {page.status === 'processing' && (
-                  <div className="flex items-center gap-2 text-sm text-teal-700 py-3">
+                  <div className="flex items-center gap-2 text-sm text-[#087F73] py-3">
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Gemini Flash ile sayfa okunuyor...</span>
+                    <span>Sayfa OCR ile okunuyor...</span>
                   </div>
                 )}
 
@@ -690,7 +791,7 @@ export function PageGrid({
                           key={blk.id}
                           className={`space-y-1.5 ${
                             isNote
-                              ? 'bg-[#F5F7F9] border border-slate-200 rounded-xl p-3'
+                              ? 'bg-[#F4F6F8] border border-slate-200 rounded-xl p-3'
                               : ''
                           }`}
                         >
@@ -712,7 +813,7 @@ export function PageGrid({
                                 : 'font-book-serif text-[15px]'
                             } ${
                               blk.type === 'heading'
-                                ? 'text-xl font-bold text-[#0F2540]'
+                                ? 'text-xl font-bold text-[#10243D]'
                                 : blk.type === 'subheading'
                                   ? 'text-base font-semibold text-slate-900'
                                   : isNote
@@ -725,7 +826,7 @@ export function PageGrid({
                           {blk.translation && blk.translation !== blk.text && (
                             <div
                               dir="ltr"
-                              className="text-sm text-slate-600 bg-[#F5F7F9] border border-slate-200/70 rounded-xl px-3.5 py-2.5 font-book-serif"
+                              className="text-sm text-slate-600 bg-[#F4F6F8] border border-slate-200/70 rounded-xl px-3.5 py-2.5 font-book-serif"
                             >
                               {blk.translation}
                             </div>
@@ -769,8 +870,28 @@ export function PageGrid({
               </section>
             );
           })}
+          {remainingPages > 0 && (
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setVisibleCount((c) => c + 40)}
+                className="min-h-[42px] px-4 rounded-xl border border-slate-200 bg-white hover:bg-[#F4F6F8] text-xs font-semibold text-[#10243D] font-tabular"
+              >
+                Daha Fazla Göster ({remainingPages} kaldı)
+              </button>
+              <button
+                type="button"
+                onClick={() => setVisibleCount(visiblePages.length)}
+                className="min-h-[42px] px-4 rounded-xl text-xs font-semibold text-[#087F73] hover:bg-[#087F73]/10"
+              >
+                Tümünü Göster
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>
   );
 }
+
+export const PageGrid = memo(PageGridInner);

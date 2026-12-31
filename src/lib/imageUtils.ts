@@ -1,5 +1,7 @@
-const MAX_FULL_SIDE = 3200;
-const MAX_THUMB_SIDE = 380;
+import { getDevicePerformanceProfile } from './perfUtils';
+
+const DEFAULT_MAX_FULL_SIDE = 3200;
+const DEFAULT_MAX_THUMB_SIDE = 380;
 
 function canvasToBlob(canvas: HTMLCanvasElement, mimeType: string, quality: number): Promise<Blob> {
   return new Promise((resolve, reject) => {
@@ -62,13 +64,18 @@ export async function processImageBlob(inputBlob: Blob): Promise<{
   width: number;
   height: number;
 }> {
+  const budget = getDevicePerformanceProfile();
+  const maxFull = budget.maxImageSide || DEFAULT_MAX_FULL_SIDE;
+  const maxThumb = budget.maxThumbSide || DEFAULT_MAX_THUMB_SIDE;
   const source = await decodeImageSource(inputBlob);
+  let fullCanvas: HTMLCanvasElement | null = null;
+  let thumbCanvas: HTMLCanvasElement | null = null;
   try {
-    const scale = Math.min(1, MAX_FULL_SIDE / Math.max(source.width, source.height));
+    const scale = Math.min(1, maxFull / Math.max(source.width, source.height));
     const width = Math.max(1, Math.round(source.width * scale));
     const height = Math.max(1, Math.round(source.height * scale));
 
-    const fullCanvas = document.createElement('canvas');
+    fullCanvas = document.createElement('canvas');
     fullCanvas.width = width;
     fullCanvas.height = height;
     const fullCtx = fullCanvas.getContext('2d');
@@ -77,10 +84,10 @@ export async function processImageBlob(inputBlob: Blob): Promise<{
     fullCtx.fillRect(0, 0, width, height);
     source.draw(fullCtx, width, height);
 
-    const thumbScale = Math.min(1, MAX_THUMB_SIDE / Math.max(width, height));
+    const thumbScale = Math.min(1, maxThumb / Math.max(width, height));
     const thumbW = Math.max(1, Math.round(width * thumbScale));
     const thumbH = Math.max(1, Math.round(height * thumbScale));
-    const thumbCanvas = document.createElement('canvas');
+    thumbCanvas = document.createElement('canvas');
     thumbCanvas.width = thumbW;
     thumbCanvas.height = thumbH;
     const thumbCtx = thumbCanvas.getContext('2d');
@@ -88,12 +95,20 @@ export async function processImageBlob(inputBlob: Blob): Promise<{
     thumbCtx.drawImage(fullCanvas, 0, 0, thumbW, thumbH);
 
     const [imageBlob, thumbnailBlob] = await Promise.all([
-      canvasToBlob(fullCanvas, 'image/jpeg', 0.88),
-      canvasToBlob(thumbCanvas, 'image/jpeg', 0.76),
+      canvasToBlob(fullCanvas, 'image/jpeg', budget.tier === 'low' ? 0.84 : 0.88),
+      canvasToBlob(thumbCanvas, 'image/jpeg', 0.74),
     ]);
 
     return { imageBlob, thumbnailBlob, width, height };
   } finally {
+    if (fullCanvas) {
+      fullCanvas.width = 0;
+      fullCanvas.height = 0;
+    }
+    if (thumbCanvas) {
+      thumbCanvas.width = 0;
+      thumbCanvas.height = 0;
+    }
     source.cleanup();
   }
 }
@@ -104,25 +119,32 @@ export async function processCanvasToPageBlobs(sourceCanvas: HTMLCanvasElement):
   width: number;
   height: number;
 }> {
+  const budget = getDevicePerformanceProfile();
+  const maxThumb = budget.maxThumbSide || DEFAULT_MAX_THUMB_SIDE;
   const width = sourceCanvas.width;
   const height = sourceCanvas.height;
 
-  const thumbScale = Math.min(1, MAX_THUMB_SIDE / Math.max(width, height));
+  const thumbScale = Math.min(1, maxThumb / Math.max(width, height));
   const thumbW = Math.max(1, Math.round(width * thumbScale));
   const thumbH = Math.max(1, Math.round(height * thumbScale));
   const thumbCanvas = document.createElement('canvas');
-  thumbCanvas.width = thumbW;
-  thumbCanvas.height = thumbH;
-  const thumbCtx = thumbCanvas.getContext('2d');
-  if (!thumbCtx) throw new Error('Küçük resim oluşturulamadı.');
-  thumbCtx.drawImage(sourceCanvas, 0, 0, thumbW, thumbH);
+  try {
+    thumbCanvas.width = thumbW;
+    thumbCanvas.height = thumbH;
+    const thumbCtx = thumbCanvas.getContext('2d');
+    if (!thumbCtx) throw new Error('Küçük resim oluşturulamadı.');
+    thumbCtx.drawImage(sourceCanvas, 0, 0, thumbW, thumbH);
 
-  const [imageBlob, thumbnailBlob] = await Promise.all([
-    canvasToBlob(sourceCanvas, 'image/jpeg', 0.9),
-    canvasToBlob(thumbCanvas, 'image/jpeg', 0.76),
-  ]);
+    const [imageBlob, thumbnailBlob] = await Promise.all([
+      canvasToBlob(sourceCanvas, 'image/jpeg', budget.tier === 'low' ? 0.85 : 0.9),
+      canvasToBlob(thumbCanvas, 'image/jpeg', 0.74),
+    ]);
 
-  return { imageBlob, thumbnailBlob, width, height };
+    return { imageBlob, thumbnailBlob, width, height };
+  } finally {
+    thumbCanvas.width = 0;
+    thumbCanvas.height = 0;
+  }
 }
 
 export async function rotateImageBlob(
@@ -135,12 +157,13 @@ export async function rotateImageBlob(
   height: number;
 }> {
   const source = await decodeImageSource(inputBlob);
+  let canvas: HTMLCanvasElement | null = null;
   try {
     const swapDims = degrees === 90 || degrees === -90;
     const targetW = swapDims ? source.height : source.width;
     const targetH = swapDims ? source.width : source.height;
 
-    const canvas = document.createElement('canvas');
+    canvas = document.createElement('canvas');
     canvas.width = targetW;
     canvas.height = targetH;
     const ctx = canvas.getContext('2d');
@@ -148,21 +171,15 @@ export async function rotateImageBlob(
 
     ctx.translate(targetW / 2, targetH / 2);
     ctx.rotate((degrees * Math.PI) / 180);
-    ctx.drawImage(
-      (() => {
-        const tmp = document.createElement('canvas');
-        tmp.width = source.width;
-        tmp.height = source.height;
-        const tctx = tmp.getContext('2d');
-        if (tctx) source.draw(tctx, source.width, source.height);
-        return tmp;
-      })(),
-      -source.width / 2,
-      -source.height / 2,
-    );
+    ctx.translate(-source.width / 2, -source.height / 2);
+    source.draw(ctx, source.width, source.height);
 
-    return processCanvasToPageBlobs(canvas);
+    return await processCanvasToPageBlobs(canvas);
   } finally {
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
     source.cleanup();
   }
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -6,6 +6,7 @@ import {
   Check,
   Download,
   FileUp,
+  Globe,
   Home,
   Languages,
   Layers,
@@ -15,15 +16,46 @@ import {
   SlidersHorizontal,
   Square,
 } from 'lucide-react';
-import { CameraModal, type CameraCapturePayload } from './components/CameraModal';
-import { CornerAdjustModal } from './components/CornerAdjustModal';
-import { ExportModal } from './components/ExportModal';
-import { HomeDashboard, type ProjectSummary } from './components/HomeDashboard';
+import type { CameraCapturePayload } from './components/CameraModal';
+import { ConfirmDialog } from './components/ConfirmDialog';
+import {
+  HomeDashboard,
+  type NewProjectOptions,
+  type ProjectSummary,
+} from './components/HomeDashboard';
 import { PageGrid } from './components/PageGrid';
-import { ProjectsModal } from './components/ProjectsModal';
-import { SideBySideEditor } from './components/SideBySideEditor';
 import { ToastBanner, type ToastMessage } from './components/ToastBanner';
 import { parseSahifeLibraryJson } from './lib/adabKitaplikAdapter';
+
+const CameraModal = lazy(() =>
+  import('./components/CameraModal').then((m) => ({ default: m.CameraModal })),
+);
+const CornerAdjustModal = lazy(() =>
+  import('./components/CornerAdjustModal').then((m) => ({
+    default: m.CornerAdjustModal,
+  })),
+);
+const ExportModal = lazy(() =>
+  import('./components/ExportModal').then((m) => ({ default: m.ExportModal })),
+);
+const ProjectsModal = lazy(() =>
+  import('./components/ProjectsModal').then((m) => ({ default: m.ProjectsModal })),
+);
+const SideBySideEditor = lazy(() =>
+  import('./components/SideBySideEditor').then((m) => ({
+    default: m.SideBySideEditor,
+  })),
+);
+const SettingsHelpModal = lazy(() =>
+  import('./components/SettingsHelpModal').then((m) => ({
+    default: m.SettingsHelpModal,
+  })),
+);
+const OnboardingModal = lazy(() =>
+  import('./components/OnboardingModal').then((m) => ({
+    default: m.OnboardingModal,
+  })),
+);
 import { processImageBlob } from './lib/imageUtils';
 import {
   convertAdabBookToBookPages,
@@ -40,14 +72,27 @@ import {
   type SupportedLanguage,
 } from './lib/languages';
 import {
+  hasCompletedOnboarding,
+  setOnboardingCompleted,
+} from './lib/i18n';
+import { useI18n } from './lib/i18nContext';
+import {
   runParallelOcrQueue,
   runParallelTranslationQueue,
 } from './lib/ocrQueue';
 import { rotateBookPageAllLayers } from './lib/pageRotationSync';
-import { renderPdfToPageImages } from './lib/pdfImport';
 import {
-  deletePageById,
+  clearOcrCheckpoint,
+  loadOcrCheckpoint,
+  saveOcrCheckpoint,
+  summarizePagesFast,
+  type OcrQueueCheckpoint,
+} from './lib/perfUtils';
+import {
+  deletePageAndReorder,
+  deletePagesBatch,
   deleteProject,
+  deleteProjectsBatch,
   getActiveProjectId,
   getProjectSummaryFromDb,
   listPagesForProject,
@@ -78,16 +123,11 @@ function createId(prefix: string): string {
 }
 
 function summarizePages(pageList: BookPage[]): ProjectSummary {
-  const sorted = [...pageList].sort((a, b) => a.order - b.order);
-  return {
-    pageCount: sorted.length,
-    doneCount: sorted.filter((p) => p.status === 'done').length,
-    errorCount: sorted.filter((p) => p.status === 'error').length,
-    firstThumbnail: sorted[0]?.thumbnailBlob,
-  };
+  return summarizePagesFast(pageList);
 }
 
 export default function App() {
+  const { t, formatNumber } = useI18n();
   const [projects, setProjects] = useState<BookProject[]>([]);
   const [activeProject, setActiveProject] = useState<BookProject | null>(null);
   const [projectSummaries, setProjectSummaries] = useState<Record<string, ProjectSummary>>({});
@@ -127,7 +167,15 @@ export default function App() {
   const [retakeTargetId, setRetakeTargetId] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [projectsOpen, setProjectsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [editorAdjustPageId, setEditorAdjustPageId] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    action: () => Promise<void>;
+  } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
@@ -142,6 +190,9 @@ export default function App() {
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [isBatchOcrRunning, setIsBatchOcrRunning] = useState(false);
   const [isBatchTranslating, setIsBatchTranslating] = useState(false);
+  const [pendingOcrResume, setPendingOcrResume] = useState<OcrQueueCheckpoint | null>(
+    null,
+  );
 
   const ocrAbortRef = useRef<AbortController | null>(null);
   const pagesRef = useRef<BookPage[]>([]);
@@ -157,12 +208,17 @@ export default function App() {
   }, []);
 
   const refreshProjectSummaries = useCallback(async (projList: BookProject[]) => {
+    const entries = await Promise.all(
+      projList.map(async (p) => ({
+        id: p.id,
+        summary: await getProjectSummaryFromDb(p.id),
+      })),
+    );
     const summaries: Record<string, ProjectSummary> = {};
     const counts: Record<string, number> = {};
-    for (const p of projList) {
-      const summary = await getProjectSummaryFromDb(p.id);
-      summaries[p.id] = summary;
-      counts[p.id] = summary.pageCount;
+    for (const entry of entries) {
+      summaries[entry.id] = entry.summary;
+      counts[entry.id] = entry.summary.pageCount;
     }
     setProjectSummaries(summaries);
     setPageCounts(counts);
@@ -172,10 +228,42 @@ export default function App() {
     async (project: BookProject, targetNav: NavSection = 'pages') => {
       setActiveProject(project);
       setActiveProjectId(project.id);
+      if (project.defaultOcrMode === 'standard' || project.defaultOcrMode === 'manuscript') {
+        setOcrMode(project.defaultOcrMode);
+      }
+      if (
+        project.defaultSourceLang &&
+        SUPPORTED_LANGUAGES.some((l) => l.code === project.defaultSourceLang)
+      ) {
+        setSourceLang(project.defaultSourceLang as SupportedLanguage);
+      }
+      if (
+        project.defaultTargetLang &&
+        SUPPORTED_LANGUAGES.some((l) => l.code === project.defaultTargetLang)
+      ) {
+        setTargetLang(project.defaultTargetLang as SupportedLanguage);
+      }
       const loadedPages = await listPagesForProject(project.id);
       setPages(loadedPages);
       setSelectedPageId(loadedPages[0]?.id ?? null);
       syncSummaryForProject(project.id, loadedPages);
+      const savedCkpt = loadOcrCheckpoint(project.id);
+      if (savedCkpt) {
+        const validIds = new Set(
+          loadedPages.filter((p) => p.status !== 'done').map((p) => p.id),
+        );
+        const stillPending = savedCkpt.remainingPageIds.filter((id) =>
+          validIds.has(id),
+        );
+        if (stillPending.length > 0) {
+          setPendingOcrResume({ ...savedCkpt, remainingPageIds: stillPending });
+        } else {
+          clearOcrCheckpoint();
+          setPendingOcrResume(null);
+        }
+      } else {
+        setPendingOcrResume(null);
+      }
       setNav(targetNav);
     },
     [syncSummaryForProject],
@@ -206,6 +294,12 @@ export default function App() {
         const target =
           existing.find((p) => p.id === savedActiveId) ?? existing[0];
         await loadProjectData(target, 'home');
+        if (!hasCompletedOnboarding() && existing.length <= 1) {
+          const initialPages = await listPagesForProject(target.id);
+          if (!cancelled && initialPages.length === 0) {
+            setOnboardingOpen(true);
+          }
+        }
       } catch (err) {
         if (!cancelled) {
           setGlobalError(
@@ -264,6 +358,31 @@ export default function App() {
     [],
   );
 
+  const handleUpdateProjectMeta = useCallback(
+    async (projectId: string, patch: { folder?: string; tags?: string[] }) => {
+      const existing =
+        activeProjectRef.current?.id === projectId
+          ? activeProjectRef.current
+          : projects.find((p) => p.id === projectId);
+      if (!existing) return;
+      setSaveState('saving');
+      const updated: BookProject = {
+        ...existing,
+        folder: patch.folder,
+        tags: patch.tags,
+        updatedAt: Date.now(),
+      };
+      setProjects((prev) => prev.map((p) => (p.id === projectId ? updated : p)));
+      if (activeProjectRef.current?.id === projectId) {
+        setActiveProject(updated);
+      }
+      await saveProject(updated);
+      setSaveState('saved');
+      notify('success', 'Klasör ve etiketler kaydedildi.');
+    },
+    [notify, projects],
+  );
+
   const handleRenameProject = useCallback(async (newTitle: string) => {
     const proj = activeProjectRef.current;
     if (!proj) return;
@@ -282,13 +401,22 @@ export default function App() {
   }, []);
 
   const handleCreateProject = useCallback(
-    async (title: string, targetNav: NavSection = 'pages') => {
-      const trimmed = title.trim() || 'Yeni Belge';
+    async (titleOrOptions: string | NewProjectOptions, targetNav: NavSection = 'pages') => {
+      const opts: NewProjectOptions =
+        typeof titleOrOptions === 'string'
+          ? { title: titleOrOptions }
+          : titleOrOptions;
+      const trimmed = opts.title.trim() || 'Yeni Belge';
+      const now = Date.now();
       const created: BookProject = {
         id: createId('book'),
         title: trimmed,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
+        createdAt: now,
+        updatedAt: now,
+        ...(opts.coverBlob ? { coverBlob: opts.coverBlob } : {}),
+        ...(opts.defaultOcrMode ? { defaultOcrMode: opts.defaultOcrMode } : {}),
+        ...(opts.defaultSourceLang ? { defaultSourceLang: opts.defaultSourceLang } : {}),
+        ...(opts.defaultTargetLang ? { defaultTargetLang: opts.defaultTargetLang } : {}),
       };
       await saveProject(created);
       const nextList = [created, ...projects];
@@ -296,11 +424,16 @@ export default function App() {
       await refreshProjectSummaries(nextList);
       await loadProjectData(created, targetNav);
       notify('success', `"${trimmed}" belgesi oluşturuldu.`);
+      if (opts.openUploadAfter === 'image') {
+        window.setTimeout(() => imageInputRef.current?.click(), 120);
+      } else if (opts.openUploadAfter === 'pdf') {
+        window.setTimeout(() => pdfInputRef.current?.click(), 120);
+      }
     },
     [loadProjectData, notify, projects, refreshProjectSummaries],
   );
 
-  const handleDeleteProject = useCallback(
+  const executeDeleteProject = useCallback(
     async (id: string) => {
       if (projects.length <= 1) {
         notify('info', 'En az bir belge kalmalıdır.');
@@ -328,22 +461,28 @@ export default function App() {
     [activeProject?.id, loadProjectData, nav, notify, projects],
   );
 
-  const handleBulkDeleteProjects = useCallback(
-    async (ids: string[]) => {
-      if (ids.length === 0) return;
-      const deletable = ids.filter((id) => projects.some((p) => p.id === id));
-      if (deletable.length === 0) return;
-      // Always keep at least one project
-      const maxDeletable = Math.max(0, projects.length - 1);
-      const toDelete = deletable.slice(0, maxDeletable);
-      if (toDelete.length === 0) {
+  const handleDeleteProject = useCallback(
+    (id: string) => {
+      if (projects.length <= 1) {
         notify('info', 'En az bir belge kalmalıdır.');
         return;
       }
+      const target = projects.find((p) => p.id === id);
+      const count = pageCounts[id] ?? 0;
+      setPendingConfirm({
+        title: `"${target?.title ?? 'Belge'}" silinsin mi?`,
+        description: `Bu kitap ve bağlı ${count} sayfa (görseller, OCR metinleri ve çeviriler dahil) bu cihazdan kalıcı olarak silinecek.`,
+        confirmLabel: 'Kalıcı Olarak Sil',
+        action: () => executeDeleteProject(id),
+      });
+    },
+    [executeDeleteProject, notify, pageCounts, projects],
+  );
+
+  const executeBulkDeleteProjects = useCallback(
+    async (toDelete: string[]) => {
       const deleteSet = new Set(toDelete);
-      for (const id of toDelete) {
-        await deleteProject(id);
-      }
+      await deleteProjectsBatch(toDelete);
       const remaining = projects.filter((p) => !deleteSet.has(p.id));
       setProjects(remaining);
       setProjectSummaries((prev) => {
@@ -362,6 +501,29 @@ export default function App() {
       notify('success', `${toDelete.length} belge silindi.`);
     },
     [activeProject, loadProjectData, notify, projects],
+  );
+
+  const handleBulkDeleteProjects = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0) return;
+      const deletable = ids.filter((id) => projects.some((p) => p.id === id));
+      if (deletable.length === 0) return;
+      // Always keep at least one project
+      const maxDeletable = Math.max(0, projects.length - 1);
+      const toDelete = deletable.slice(0, maxDeletable);
+      if (toDelete.length === 0) {
+        notify('info', 'En az bir belge kalmalıdır.');
+        return;
+      }
+      setPendingConfirm({
+        title: `${toDelete.length} kitap silinsin mi?`,
+        description:
+          'Seçili kitaplar ve içerdikleri tüm sayfalar tek işlemde kalıcı olarak silinecek. Gerekirse önceden tam yedek alın.',
+        confirmLabel: `${toDelete.length} Kitabı Sil`,
+        action: () => executeBulkDeleteProjects(toDelete),
+      });
+    },
+    [executeBulkDeleteProjects, notify, projects],
   );
 
   const handleOpenExportForProject = useCallback(
@@ -573,6 +735,8 @@ export default function App() {
         const { file, displayName, kind } = mediaFiles[i];
         try {
           if (kind === 'pdf') {
+            setImportStatus(`PDF modülü hazırlanıyor: ${displayName}...`);
+            const { renderPdfToPageImages } = await import('./lib/pdfImport');
             setImportStatus(`PDF okunuyor: ${displayName}...`);
             let renderedForFile = 0;
             await renderPdfToPageImages(
@@ -851,7 +1015,7 @@ export default function App() {
     [notify, syncSummaryForProject, touchActiveProject],
   );
 
-  const handleDeletePage = useCallback(
+  const executeDeletePage = useCallback(
     async (pageId: string) => {
       const proj = activeProjectRef.current;
       if (!proj) return;
@@ -859,10 +1023,9 @@ export default function App() {
       const remaining = pagesRef.current
         .filter((p) => p.id !== pageId)
         .map((p, idx) => ({ ...p, order: idx }));
+      await deletePageAndReorder(pageId, remaining);
       pagesRef.current = remaining;
       setPages(remaining);
-      await deletePageById(pageId);
-      await savePagesBatch(remaining);
       syncSummaryForProject(proj.id, remaining);
       if (selectedPageId === pageId) {
         setSelectedPageId(remaining[0]?.id ?? null);
@@ -875,7 +1038,22 @@ export default function App() {
     [nav, notify, selectedPageId, syncSummaryForProject, touchActiveProject],
   );
 
-  const handleBulkDeletePages = useCallback(
+  const handleDeletePage = useCallback(
+    (pageId: string) => {
+      const pageIndex = pagesRef.current.findIndex((p) => p.id === pageId);
+      const label = pageIndex >= 0 ? `Sayfa ${pageIndex + 1}` : 'Seçili sayfa';
+      setPendingConfirm({
+        title: `${label} silinsin mi?`,
+        description:
+          'Bu sayfanın görseli, OCR metni ve çevirisi bu cihazdan kalıcı olarak silinecek.',
+        confirmLabel: 'Sayfayı Sil',
+        action: () => executeDeletePage(pageId),
+      });
+    },
+    [executeDeletePage],
+  );
+
+  const executeBulkDeletePages = useCallback(
     async (pageIds: string[]) => {
       const proj = activeProjectRef.current;
       if (!proj || pageIds.length === 0) return;
@@ -884,12 +1062,9 @@ export default function App() {
       const remaining = pagesRef.current
         .filter((p) => !idSet.has(p.id))
         .map((p, idx) => ({ ...p, order: idx }));
+      await deletePagesBatch(pageIds, remaining);
       pagesRef.current = remaining;
       setPages(remaining);
-      for (const id of pageIds) {
-        await deletePageById(id);
-      }
-      await savePagesBatch(remaining);
       syncSummaryForProject(proj.id, remaining);
       if (selectedPageId && idSet.has(selectedPageId)) {
         setSelectedPageId(remaining[0]?.id ?? null);
@@ -900,6 +1075,20 @@ export default function App() {
       notify('success', `${pageIds.length} sayfa silindi.`);
     },
     [nav, notify, selectedPageId, syncSummaryForProject, touchActiveProject],
+  );
+
+  const handleBulkDeletePages = useCallback(
+    (pageIds: string[]) => {
+      if (pageIds.length === 0) return;
+      setPendingConfirm({
+        title: `${pageIds.length} sayfa silinsin mi?`,
+        description:
+          'Seçili sayfalar tek atomik işlemde kalıcı olarak silinecek ve kalan sayfalar yeniden sıralanacak.',
+        confirmLabel: `${pageIds.length} Sayfayı Sil`,
+        action: () => executeBulkDeletePages(pageIds),
+      });
+    },
+    [executeBulkDeletePages],
   );
 
   const patchPageLive = useCallback(
@@ -938,20 +1127,70 @@ export default function App() {
     if (targets.length === 0) return;
 
     setGlobalError(null);
+    setPendingOcrResume(null);
     const controller = new AbortController();
     ocrAbortRef.current = controller;
     setIsBatchOcrRunning(true);
 
-    try {
-      await runParallelOcrQueue(targets, patchPageLive, controller.signal, {
+    const activeProjId = activeProjectRef.current?.id;
+    const remainingSet = new Set(targets.map((t) => t.id));
+    let completedCount = 0;
+    if (activeProjId) {
+      saveOcrCheckpoint({
+        projectId: activeProjId,
         ocrMode,
-        sourceLang,
-        targetLang,
-        otaTranscription,
+        remainingPageIds: [...remainingSet],
+        totalCount: targets.length,
+        completedCount: 0,
+        updatedAt: Date.now(),
       });
+    }
+
+    try {
+      await runParallelOcrQueue(
+        targets,
+        (pageId, patch) => {
+          patchPageLive(pageId, patch);
+          if (patch.status === 'done' || patch.status === 'error') {
+            remainingSet.delete(pageId);
+            if (patch.status === 'done') completedCount += 1;
+            if (activeProjId) {
+              if (remainingSet.size === 0) {
+                clearOcrCheckpoint();
+              } else {
+                saveOcrCheckpoint({
+                  projectId: activeProjId,
+                  ocrMode,
+                  remainingPageIds: [...remainingSet],
+                  totalCount: targets.length,
+                  completedCount,
+                  updatedAt: Date.now(),
+                });
+              }
+            }
+          }
+        },
+        controller.signal,
+        {
+          ocrMode,
+          sourceLang,
+          targetLang,
+          otaTranscription,
+        },
+      );
       await touchActiveProject();
       if (!controller.signal.aborted) {
+        clearOcrCheckpoint();
         notify('success', `${targets.length} sayfanın OCR işlemi tamamlandı.`);
+      } else if (activeProjId && remainingSet.size > 0) {
+        setPendingOcrResume({
+          projectId: activeProjId,
+          ocrMode,
+          remainingPageIds: [...remainingSet],
+          totalCount: targets.length,
+          completedCount,
+          updatedAt: Date.now(),
+        });
       }
     } catch (err) {
       notify(
@@ -1155,94 +1394,120 @@ export default function App() {
     : undefined;
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F5F7F9] text-[#1E242B] pb-20 md:pb-10">
+    <div className="min-h-screen flex flex-col bg-[#F4F6F8] text-[#1E242B] pb-[calc(5.25rem+env(safe-area-inset-bottom,0px))] md:pb-10">
+      {/* Skip to main content link for keyboard & screen-reader users */}
+      <a
+        href="#sahife-main"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:start-2 focus:z-[100] focus:px-4 focus:py-2 focus:rounded-xl focus:bg-[#10243D] focus:text-white focus:text-xs focus:font-semibold"
+      >
+        {t('a11y.skipToMain')}
+      </a>
+
       {/* Top Bar: 3 clean zones, compact height */}
       <header className="sticky top-0 z-30 h-[52px] sm:h-14 bg-white/95 backdrop-blur-md border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4 sm:gap-8">
         {/* Zone 1: Brand Wordmark */}
         <button
           type="button"
           onClick={() => setNav('home')}
-          className="text-lg font-bold tracking-tight text-[#0F2540] whitespace-nowrap shrink-0 flex items-center gap-2"
+          className="text-lg font-bold tracking-tight text-[#10243D] whitespace-nowrap shrink-0 flex items-center"
         >
-          <span className="w-2.5 h-2.5 rounded-full bg-teal-600" aria-hidden="true" />
-          <span>Sahife</span>
+          <span>{t('app.name')}</span>
         </button>
 
         {/* Zone 2: Primary Desktop Navigation */}
-        <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
+        <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-[#52606D]">
           <button
             type="button"
             onClick={() => setNav('home')}
-            className={`whitespace-nowrap shrink-0 transition-colors ${
+            className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors ${
               nav === 'home'
-                ? 'text-[#0F2540] font-semibold'
-                : 'hover:text-[#0F2540]'
+                ? 'border-[#087F73] text-[#10243D] font-semibold'
+                : 'border-transparent hover:text-[#10243D]'
             }`}
           >
-            Ana Panel
+            {t('nav.home')}
           </button>
           <button
             type="button"
             onClick={() => setNav('pages')}
-            className={`whitespace-nowrap shrink-0 transition-colors ${
+            className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors ${
               nav === 'pages'
-                ? 'text-[#0F2540] font-semibold'
-                : 'hover:text-[#0F2540]'
+                ? 'border-[#087F73] text-[#10243D] font-semibold'
+                : 'border-transparent hover:text-[#10243D]'
             }`}
           >
-            Sayfalar
+            {t('nav.library')}
           </button>
           <button
             type="button"
-            disabled={pages.length === 0}
             onClick={() => {
+              if (pages.length === 0) {
+                notify('info', t('error.addPageFirst'));
+                return;
+              }
               if (!selectedPageId && pages[0]) setSelectedPageId(pages[0].id);
               setNav('editor');
             }}
-            className={`whitespace-nowrap shrink-0 transition-colors disabled:opacity-40 ${
+            className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors ${
               nav === 'editor'
-                ? 'text-[#0F2540] font-semibold'
-                : 'hover:text-[#0F2540]'
+                ? 'border-[#087F73] text-[#10243D] font-semibold'
+                : pages.length === 0
+                  ? 'border-transparent text-slate-400 hover:text-[#52606D]'
+                  : 'border-transparent hover:text-[#10243D]'
             }`}
           >
-            Düzenleyici
+            {t('nav.editor')}
           </button>
           <button
             type="button"
-            disabled={pages.length === 0}
-            onClick={() => setExportOpen(true)}
-            className="hover:text-[#0F2540] transition-colors whitespace-nowrap shrink-0 disabled:opacity-40"
+            onClick={() => {
+              if (pages.length === 0) {
+                notify('info', t('error.addPageForExport'));
+                return;
+              }
+              setExportOpen(true);
+            }}
+            className={`whitespace-nowrap shrink-0 py-1 border-b-2 border-transparent transition-colors ${
+              pages.length === 0
+                ? 'text-slate-400 hover:text-[#52606D]'
+                : 'hover:text-[#10243D]'
+            }`}
           >
-            Dışa Aktar
+            {t('nav.export')}
           </button>
         </nav>
 
-        {/* Zone 3: Primary Action */}
+        {/* Zone 3: Language/Settings & Primary Action */}
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => setProjectsOpen(true)}
-            className="md:hidden min-h-[40px] px-2.5 rounded-lg text-xs font-medium text-[#1E242B] hover:bg-slate-100 whitespace-nowrap"
+            onClick={() => setSettingsOpen(true)}
+            aria-label={t('nav.settings')}
+            title={t('settings.title')}
+            className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl border border-slate-200 bg-white hover:bg-[#F4F6F8] text-[#52606D] hover:text-[#10243D] transition-colors shrink-0"
           >
-            Kitaplık
+            <Globe className="w-4 h-4" />
           </button>
           <button
             type="button"
             onClick={openContinuousCamera}
-            className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+            className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#087F73] hover:bg-[#06665C] text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
           >
             <Camera className="w-4 h-4" />
-            <span>Yeni Tarama</span>
+            <span>{t('action.newScan')}</span>
           </button>
         </div>
       </header>
 
       {/* Main Workspace */}
-      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 pt-4 sm:pt-6 space-y-5">
+      <main
+        id="sahife-main"
+        className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 pt-4 sm:pt-6 space-y-5"
+      >
         {/* Global Single-Line Import Status & Error Feedback (visible on Home, Pages & Editor) */}
         {importStatus && nav === 'home' && (
-          <div className="px-3.5 py-2.5 rounded-xl bg-white border border-teal-200 text-xs font-medium text-[#0F2540] flex items-center gap-2 shadow-xs">
-            <Loader2 className="w-4 h-4 animate-spin text-teal-700 shrink-0" />
+          <div className="px-3.5 py-2.5 rounded-xl bg-white border border-teal-200 text-xs font-medium text-[#10243D] flex items-center gap-2 shadow-xs">
+            <Loader2 className="w-4 h-4 animate-spin text-[#087F73] shrink-0" />
             <span className="truncate">{importStatus}</span>
           </div>
         )}
@@ -1260,21 +1525,24 @@ export default function App() {
               onClick={() => setGlobalError(null)}
               className="text-xs font-semibold underline shrink-0"
             >
-              Gizle
+              {t('action.hide')}
             </button>
           </div>
         )}
 
         {isInitializing ? (
           <div className="py-20 text-center space-y-3">
-            <Loader2 className="w-6 h-6 animate-spin text-teal-700 mx-auto" />
-            <p className="text-sm text-slate-500">Kitaplık yükleniyor...</p>
+            <Loader2 className="w-6 h-6 animate-spin text-[#087F73] mx-auto" />
+            <p className="text-sm text-[#52606D]">{t('status.loadingLibrary')}</p>
           </div>
         ) : nav === 'home' ? (
           <HomeDashboard
             projects={projects}
             activeProjectId={activeProject?.id ?? ''}
             summaries={projectSummaries}
+            defaultOcrMode={ocrMode}
+            defaultSourceLang={sourceLang}
+            defaultTargetLang={targetLang}
             onStartNewScan={openContinuousCamera}
             onImportImages={() => imageInputRef.current?.click()}
             onImportPdf={() => pdfInputRef.current?.click()}
@@ -1292,9 +1560,12 @@ export default function App() {
               }
             }}
             onOpenExportForProject={(projectId) => void handleOpenExportForProject(projectId)}
-            onCreateProject={(title) => void handleCreateProject(title, 'pages')}
+            onCreateProject={(titleOrOptions) => void handleCreateProject(titleOrOptions, 'pages')}
             onRenameProject={(projectId, newTitle) =>
               void handleRenameProjectById(projectId, newTitle)
+            }
+            onUpdateProjectMeta={(projectId, patch) =>
+              void handleUpdateProjectMeta(projectId, patch)
             }
             onDeleteProject={(projectId) => void handleDeleteProject(projectId)}
             onBulkDeleteProjects={(ids) => void handleBulkDeleteProjects(ids)}
@@ -1305,26 +1576,33 @@ export default function App() {
             <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-xs space-y-4">
               <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                 <div className="min-w-0 space-y-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <input
                       type="text"
                       value={activeProject?.title ?? ''}
                       onChange={(e) => void handleRenameProject(e.target.value)}
                       aria-label="Belge veya kitap adı"
-                      className="text-lg sm:text-xl font-bold text-[#0F2540] bg-transparent border-b border-transparent hover:border-slate-200 focus:border-teal-600 focus:outline-none py-0.5 w-full max-w-md truncate"
+                      className="text-lg sm:text-xl font-bold text-[#10243D] bg-transparent border-b border-transparent hover:border-slate-200 focus:border-[#087F73] focus:outline-none py-0.5 w-full max-w-md truncate"
                     />
+                    <button
+                      type="button"
+                      onClick={() => setProjectsOpen(true)}
+                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 bg-[#F4F6F8] hover:bg-slate-200/70 text-[11px] font-semibold text-[#10243D] whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      {t('action.allBooks', { count: formatNumber(projects.length) })}
+                    </button>
                   </div>
 
                   {/* Unboxed Zero-Pill Metadata */}
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 font-tabular">
-                    <span>{pages.length} sayfa</span>
+                    <span>{t('status.pagesCount', { count: formatNumber(pages.length) })}</span>
                     <span aria-hidden="true">·</span>
-                    <span>{doneCount} okundu</span>
+                    <span>{t('status.doneCount', { count: formatNumber(doneCount) })}</span>
                     {errorCount > 0 && (
                       <>
                         <span aria-hidden="true">·</span>
                         <span className="text-red-700 font-medium">
-                          {errorCount} hatalı
+                          {t('status.errorCount', { count: formatNumber(errorCount) })}
                         </span>
                       </>
                     )}
@@ -1333,12 +1611,12 @@ export default function App() {
                       {saveState === 'saving' ? (
                         <>
                           <Loader2 className="w-3 h-3 animate-spin" />
-                          Kaydediliyor...
+                          {t('status.saving')}
                         </>
                       ) : (
                         <>
                           <Check className="w-3 h-3 text-teal-600" />
-                          Cihazda kaydedildi
+                          {t('status.savedOnDevice')}
                         </>
                       )}
                     </span>
@@ -1350,10 +1628,10 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-[#F5F7F9] text-xs font-semibold text-[#1E242B] flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                    className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-[#F4F6F8] text-xs font-semibold text-[#1E242B] flex items-center gap-1.5 transition-colors whitespace-nowrap"
                   >
-                    <FileUp className="w-4 h-4 text-slate-500" />
-                    <span>Fotoğraf / PDF Ekle</span>
+                    <FileUp className="w-4 h-4 text-[#52606D]" />
+                    <span>{t('action.importMedia')}</span>
                   </button>
 
                   {pages.length > 0 && (
@@ -1364,15 +1642,18 @@ export default function App() {
                         onClick={() => void handleRunBatchOcr(false)}
                         className={`min-h-[44px] px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                           isBatchOcrRunning
-                            ? 'bg-[#0F2540] hover:bg-slate-800 text-white'
-                            : 'bg-teal-700 hover:bg-teal-800 disabled:opacity-45 text-white'
+                            ? 'bg-[#10243D] hover:bg-slate-800 text-white'
+                            : 'bg-[#087F73] hover:bg-[#06665C] disabled:opacity-45 text-white'
                         }`}
                       >
                         {isBatchOcrRunning ? (
                           <>
                             <Square className="w-3.5 h-3.5 fill-current" />
                             <span>
-                              Durdur ({doneCount}/{pages.length})
+                              {t('action.stop', {
+                                done: formatNumber(doneCount),
+                                total: formatNumber(pages.length),
+                              })}
                             </span>
                           </>
                         ) : (
@@ -1380,8 +1661,8 @@ export default function App() {
                             <Play className="w-3.5 h-3.5 fill-current" />
                             <span>
                               {pendingCount > 0
-                                ? `Tümünü Oku (${pendingCount})`
-                                : 'Tüm Sayfalar Okundu'}
+                                ? t('action.readAll', { count: formatNumber(pendingCount) })
+                                : t('action.allPagesRead')}
                             </span>
                           </>
                         )}
@@ -1394,7 +1675,7 @@ export default function App() {
                           className="min-h-[44px] px-3.5 py-2 rounded-xl bg-red-50 hover:bg-red-100 border border-red-200 text-xs font-semibold text-red-700 flex items-center gap-1.5 transition-colors whitespace-nowrap"
                         >
                           <RefreshCw className="w-3.5 h-3.5" />
-                          <span>Hatalıları Dene ({errorCount})</span>
+                          <span>{t('action.retryErrors', { count: formatNumber(errorCount) })}</span>
                         </button>
                       )}
 
@@ -1408,17 +1689,17 @@ export default function App() {
                               ? 'Metin yok: önce OCR çalıştırılıp ardından çevrilir'
                               : undefined
                           }
-                          className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-[#F5F7F9] disabled:opacity-50 text-xs font-semibold text-[#1E242B] flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                          className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-[#F4F6F8] disabled:opacity-50 text-xs font-semibold text-[#1E242B] flex items-center gap-1.5 transition-colors whitespace-nowrap"
                         >
                           {isBatchTranslating ? (
-                            <Loader2 className="w-4 h-4 animate-spin text-teal-700" />
+                            <Loader2 className="w-4 h-4 animate-spin text-[#087F73]" />
                           ) : (
-                            <Languages className="w-4 h-4 text-teal-700" />
+                            <Languages className="w-4 h-4 text-[#087F73]" />
                           )}
                           <span>
-                            {targetLang === 'tr'
-                              ? 'Türkçeye Çevir'
-                              : `${getLanguageMeta(targetLang).label} Çevir`}
+                            {t('action.translateTo', {
+                              lang: getLanguageMeta(targetLang).label,
+                            })}
                           </span>
                         </button>
                       )}
@@ -1426,10 +1707,10 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => setExportOpen(true)}
-                        className="min-h-[44px] px-3.5 py-2 rounded-xl border border-[#0F2540]/20 bg-[#0F2540]/5 hover:bg-[#0F2540]/10 text-xs font-semibold text-[#0F2540] flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        className="min-h-[44px] px-3.5 py-2 rounded-xl border border-[#10243D]/20 bg-[#10243D]/5 hover:bg-[#10243D]/10 text-xs font-semibold text-[#10243D] flex items-center gap-1.5 transition-colors whitespace-nowrap"
                       >
                         <Download className="w-4 h-4" />
-                        <span>Dışa Aktar</span>
+                        <span>{t('nav.export')}</span>
                       </button>
                     </>
                   )}
@@ -1446,8 +1727,8 @@ export default function App() {
                       onClick={() => setOcrMode('standard')}
                       className={`min-h-[34px] px-3 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
                         ocrMode === 'standard'
-                          ? 'bg-white text-[#0F2540] shadow-xs'
-                          : 'text-slate-600 hover:text-[#1E242B]'
+                          ? 'bg-white text-[#10243D] shadow-xs'
+                          : 'text-[#52606D] hover:text-[#1E242B]'
                       }`}
                     >
                       Standart
@@ -1457,15 +1738,15 @@ export default function App() {
                       onClick={() => setOcrMode('manuscript')}
                       className={`min-h-[34px] px-3 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
                         ocrMode === 'manuscript'
-                          ? 'bg-white text-teal-800 shadow-xs'
-                          : 'text-slate-600 hover:text-[#1E242B]'
+                          ? 'bg-white text-[#087F73] shadow-xs'
+                          : 'text-[#52606D] hover:text-[#1E242B]'
                       }`}
                     >
                       El Yazması
                     </button>
                   </div>
                   {ocrMode === 'manuscript' && (
-                    <span className="text-[11px] text-teal-800 font-medium">
+                    <span className="text-[11px] text-[#087F73] font-medium">
                       Ana metin + 4 kenar (haşiye) parçalanıp döndürülerek okunur
                     </span>
                   )}
@@ -1477,7 +1758,7 @@ export default function App() {
                     value={sourceLang}
                     onChange={(e) => setSourceLang(e.target.value as SupportedLanguage)}
                     aria-label="Kaynak dil"
-                    className="min-h-[34px] px-2.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-[#0F2540]"
+                    className="min-h-[34px] px-2.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-[#10243D]"
                   >
                     {SUPPORTED_LANGUAGES.map((lang) => (
                       <option key={lang.code} value={lang.code}>
@@ -1494,7 +1775,7 @@ export default function App() {
                     }}
                     aria-label="Kaynak ve hedef dili değiştir"
                     title="Dilleri yer değiştir"
-                    className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600 transition-colors"
+                    className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-xl border border-slate-200 bg-[#F4F6F8] hover:bg-slate-200/70 text-[#52606D] transition-colors"
                   >
                     <ArrowLeftRight className="w-3.5 h-3.5" />
                   </button>
@@ -1502,7 +1783,7 @@ export default function App() {
                     value={targetLang}
                     onChange={(e) => setTargetLang(e.target.value as SupportedLanguage)}
                     aria-label="Hedef dil"
-                    className="min-h-[34px] px-2.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-teal-800"
+                    className="min-h-[34px] px-2.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-[#087F73]"
                   >
                     {SUPPORTED_LANGUAGES.map((lang) => (
                       <option key={lang.code} value={lang.code}>
@@ -1516,9 +1797,9 @@ export default function App() {
               {/* Active Batch / Import Progress */}
               {(importStatus || isBatchOcrRunning || isBatchTranslating) && (
                 <div className="pt-3 border-t border-slate-100 space-y-2">
-                  <div className="flex items-center justify-between text-xs text-[#0F2540] font-medium">
+                  <div className="flex items-center justify-between text-xs text-[#10243D] font-medium">
                     <span className="flex items-center gap-2">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-700" />
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#087F73]" />
                       {importStatus ||
                         (isBatchOcrRunning
                           ? ocrMode === 'manuscript'
@@ -1535,7 +1816,7 @@ export default function App() {
                   {pages.length > 0 && isBatchOcrRunning && (
                     <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
                       <div
-                        className="h-full bg-teal-600 transition-all duration-300"
+                        className="h-full bg-[#087F73] transition-all duration-300"
                         style={{
                           width: `${Math.round((doneCount / Math.max(1, pages.length)) * 100)}%`,
                         }}
@@ -1560,6 +1841,41 @@ export default function App() {
                   </button>
                 </div>
               )}
+
+              {pendingOcrResume && !isBatchOcrRunning && (
+                <div className="p-3 rounded-xl bg-[#087F73]/10 border border-[#087F73]/25 text-xs text-[#10243D] flex flex-wrap items-center justify-between gap-2">
+                  {/* i18n key: ocr.resumeBanner (Yarıda kalan OCR kuyruğu) */}
+                  <div className="font-medium font-tabular">
+                    {t('ocr.resumeBanner', {
+                      count: formatNumber(pendingOcrResume.remainingPageIds.length),
+                    })}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const ids = pendingOcrResume.remainingPageIds;
+                        setPendingOcrResume(null);
+                        clearOcrCheckpoint();
+                        void handleBulkOcrPages(ids);
+                      }}
+                      className="min-h-[34px] px-3 rounded-lg bg-[#087F73] hover:bg-[#06665C] text-white font-semibold"
+                    >
+                      {t('action.resume')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingOcrResume(null);
+                        clearOcrCheckpoint();
+                      }}
+                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-300 bg-white text-slate-600 font-medium"
+                    >
+                      {t('action.dismiss')}
+                    </button>
+                  </div>
+                </div>
+              )}
             </section>
 
             {/* View Content */}
@@ -1582,29 +1898,38 @@ export default function App() {
                 onTranslatePage={(id) => void handleTranslatePage(id)}
               />
             ) : (
-              <SideBySideEditor
-                pages={pages}
-                activePageId={selectedPageId}
-                onSelectPage={setSelectedPageId}
-                onBackToGrid={() => setNav('pages')}
-                onUpdateBlocks={handleUpdateBlocks}
-                onUpdatePage={patchPageLive}
-                onRotatePage={(id) => void handleRotatePage(id)}
-                onMovePage={(from, to) => void handleMovePage(from, to)}
-                onDeletePage={(id) => void handleDeletePage(id)}
-                onAddPages={() => fileInputRef.current?.click()}
-                onRetakePage={openRetakeCamera}
-                onAdjustCorners={(id) => setEditorAdjustPageId(id)}
-                onApplyVisualFilter={handleApplyVisualFilter}
-                onApplyDewarpToPage={handleApplyDewarpToPage}
-                onRunOcrForPage={(id) => void handleRunSinglePageOcr(id)}
-                onTranslatePage={(id) => void handleTranslatePage(id)}
-                sourceLang={sourceLang}
-                targetLang={targetLang}
-                otaTranscription={otaTranscription}
-                onToggleOtaTranscription={setOtaTranscription}
-                onNotify={notify}
-              />
+              <Suspense
+                fallback={
+                  <div className="py-12 flex items-center justify-center gap-2 text-sm text-slate-500">
+                    <Loader2 className="w-5 h-5 animate-spin text-[#087F73]" />
+                    <span>Düzenleyici yükleniyor...</span>
+                  </div>
+                }
+              >
+                <SideBySideEditor
+                  pages={pages}
+                  activePageId={selectedPageId}
+                  onSelectPage={setSelectedPageId}
+                  onBackToGrid={() => setNav('pages')}
+                  onUpdateBlocks={handleUpdateBlocks}
+                  onUpdatePage={patchPageLive}
+                  onRotatePage={(id) => void handleRotatePage(id)}
+                  onMovePage={(from, to) => void handleMovePage(from, to)}
+                  onDeletePage={(id) => void handleDeletePage(id)}
+                  onAddPages={() => fileInputRef.current?.click()}
+                  onRetakePage={openRetakeCamera}
+                  onAdjustCorners={(id) => setEditorAdjustPageId(id)}
+                  onApplyVisualFilter={handleApplyVisualFilter}
+                  onApplyDewarpToPage={handleApplyDewarpToPage}
+                  onRunOcrForPage={(id) => void handleRunSinglePageOcr(id)}
+                  onTranslatePage={(id) => void handleTranslatePage(id)}
+                  sourceLang={sourceLang}
+                  targetLang={targetLang}
+                  otaTranscription={otaTranscription}
+                  onToggleOtaTranscription={setOtaTranscription}
+                  onNotify={notify}
+                />
+              </Suspense>
             )}
           </>
         )}
@@ -1619,57 +1944,82 @@ export default function App() {
           <button
             type="button"
             onClick={() => setNav('home')}
-            className={`h-full flex flex-col items-center justify-center gap-0.5 ${
-              nav === 'home' ? 'text-teal-700 font-semibold' : 'text-slate-600'
+            className={`relative h-full flex flex-col items-center justify-center gap-0.5 transition-colors ${
+              nav === 'home' ? 'text-[#087F73] font-semibold' : 'text-[#52606D]'
             }`}
           >
+            {nav === 'home' && (
+              <span className="absolute top-0 inset-x-3 h-0.5 bg-[#087F73] rounded-b" aria-hidden="true" />
+            )}
             <Home className="w-5 h-5" />
-            <span className="text-[11px]">Panel</span>
+            <span className="text-[11px] leading-tight whitespace-nowrap">{t('nav.home')}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setNav('pages')}
-            className={`h-full flex flex-col items-center justify-center gap-0.5 ${
-              nav === 'pages' ? 'text-teal-700 font-semibold' : 'text-slate-600'
+            className={`relative h-full flex flex-col items-center justify-center gap-0.5 transition-colors ${
+              nav === 'pages' ? 'text-[#087F73] font-semibold' : 'text-[#52606D]'
             }`}
           >
+            {nav === 'pages' && (
+              <span className="absolute top-0 inset-x-3 h-0.5 bg-[#087F73] rounded-b" aria-hidden="true" />
+            )}
             <Layers className="w-5 h-5" />
-            <span className="text-[11px]">Sayfalar</span>
+            <span className="text-[11px] leading-tight whitespace-nowrap">{t('nav.library')}</span>
           </button>
 
           <button
             type="button"
             onClick={openContinuousCamera}
-            className="h-full flex flex-col items-center justify-center gap-0.5 text-teal-700 font-semibold"
+            className="relative h-full flex flex-col items-center justify-center gap-0.5 text-[#087F73] font-semibold"
           >
-            <Camera className="w-5 h-5" />
-            <span className="text-[11px]">Tara</span>
+            <span className="w-9 h-9 -mt-1 rounded-xl bg-[#087F73] text-white flex items-center justify-center shadow-sm">
+              <Camera className="w-4 h-4" />
+            </span>
+            <span className="text-[10px] leading-none whitespace-nowrap">{t('nav.scan')}</span>
           </button>
 
           <button
             type="button"
-            disabled={pages.length === 0}
             onClick={() => {
+              if (pages.length === 0) {
+                notify('info', t('error.addPageFirst'));
+                return;
+              }
               if (!selectedPageId && pages[0]) setSelectedPageId(pages[0].id);
               setNav('editor');
             }}
-            className={`h-full flex flex-col items-center justify-center gap-0.5 disabled:opacity-40 ${
-              nav === 'editor' ? 'text-teal-700 font-semibold' : 'text-slate-600'
+            className={`relative h-full flex flex-col items-center justify-center gap-0.5 transition-colors ${
+              nav === 'editor'
+                ? 'text-[#087F73] font-semibold'
+                : pages.length === 0
+                  ? 'text-[#52606D]/70'
+                  : 'text-[#52606D]'
             }`}
           >
+            {nav === 'editor' && (
+              <span className="absolute top-0 inset-x-3 h-0.5 bg-[#087F73] rounded-b" aria-hidden="true" />
+            )}
             <SlidersHorizontal className="w-5 h-5" />
-            <span className="text-[11px]">Düzenle</span>
+            <span className="text-[11px] leading-tight whitespace-nowrap">{t('nav.editor')}</span>
           </button>
 
           <button
             type="button"
-            disabled={pages.length === 0}
-            onClick={() => setExportOpen(true)}
-            className="h-full flex flex-col items-center justify-center gap-0.5 text-slate-600 disabled:opacity-40"
+            onClick={() => {
+              if (pages.length === 0) {
+                notify('info', t('error.addPageForExport'));
+                return;
+              }
+              setExportOpen(true);
+            }}
+            className={`relative h-full flex flex-col items-center justify-center gap-0.5 transition-colors ${
+              pages.length === 0 ? 'text-[#52606D]/70' : 'text-[#52606D]'
+            }`}
           >
             <BookOpen className="w-5 h-5" />
-            <span className="text-[11px]">Aktar</span>
+            <span className="text-[10px] leading-tight whitespace-nowrap">{t('nav.export')}</span>
           </button>
         </div>
       </nav>
@@ -1700,97 +2050,178 @@ export default function App() {
         className="hidden"
       />
 
-      {/* Modals */}
-      <CameraModal
-        isOpen={cameraOpen}
-        mode={cameraMode}
-        retakePageNumber={retakePageIndex}
-        onClose={() => {
-          setCameraOpen(false);
-          setRetakeTargetId(null);
-        }}
-        onCapture={handleCameraCapture}
-      />
+      {/* Lazy-Loaded Modals */}
+      {cameraOpen && (
+        <Suspense fallback={null}>
+          <CameraModal
+            isOpen={cameraOpen}
+            mode={cameraMode}
+            retakePageNumber={retakePageIndex}
+            onClose={() => {
+              setCameraOpen(false);
+              setRetakeTargetId(null);
+            }}
+            onCapture={handleCameraCapture}
+            onImportPdf={() => {
+              setCameraOpen(false);
+              window.setTimeout(() => pdfInputRef.current?.click(), 80);
+            }}
+          />
+        </Suspense>
+      )}
 
-      <ExportModal
-        isOpen={exportOpen}
-        onClose={() => setExportOpen(false)}
-        projectTitle={activeProject?.title || 'Sahife Kitap'}
-        bookId={
-          activeProject?.id && !/^book_\d{10,}_/.test(activeProject.id)
-            ? activeProject.id
-            : undefined
-        }
-        pages={pages}
-        activePageId={selectedPageId}
-        sourceLang={sourceLang}
-        targetLang={targetLang}
-        onApplyDewarpToPage={handleApplyDewarpToPage}
-        onNotify={notify}
-      />
+      {exportOpen && (
+        <Suspense fallback={null}>
+          <ExportModal
+            isOpen={exportOpen}
+            onClose={() => setExportOpen(false)}
+            projectTitle={activeProject?.title || 'Sahife Kitap'}
+            bookId={
+              activeProject?.id && !/^book_\d{10,}_/.test(activeProject.id)
+                ? activeProject.id
+                : undefined
+            }
+            pages={pages}
+            activePageId={selectedPageId}
+            sourceLang={sourceLang}
+            targetLang={targetLang}
+            onApplyDewarpToPage={handleApplyDewarpToPage}
+            onNotify={notify}
+          />
+        </Suspense>
+      )}
 
-      <CornerAdjustModal
-        isOpen={Boolean(editorAdjustPageId)}
-        rawBlob={
-          (() => {
-            const p = pages.find((item) => item.id === editorAdjustPageId);
-            return p ? p.rawImageBlob ?? p.ocrImageBlob ?? p.imageBlob : null;
-          })()
-        }
-        initialCorners={
-          pages.find((item) => item.id === editorAdjustPageId)?.corners ?? null
-        }
-        initialFilterEnabled={
-          pages.find((item) => item.id === editorAdjustPageId)?.filterApplied ??
-          false
-        }
-        onCancel={() => setEditorAdjustPageId(null)}
-        onConfirm={async (res) => {
-          const targetId = editorAdjustPageId;
-          setEditorAdjustPageId(null);
-          if (!targetId) return;
-          const target = pagesRef.current.find((p) => p.id === targetId);
-          if (!target) return;
-          setSaveState('saving');
-          const updated: BookPage = {
-            ...target,
-            imageBlob: res.imageBlob,
-            ocrImageBlob: res.ocrImageBlob,
-            thumbnailBlob: res.thumbnailBlob,
-            rawImageBlob: res.rawImageBlob,
-            corners: res.corners,
-            filterApplied: res.filterApplied,
-            width: res.width,
-            height: res.height,
-            updatedAt: Date.now(),
-          };
-          const nextPages = pagesRef.current.map((p) =>
-            p.id === targetId ? updated : p,
-          );
-          pagesRef.current = nextPages;
-          setPages(nextPages);
-          await savePage(updated);
-          if (activeProjectRef.current) {
-            syncSummaryForProject(activeProjectRef.current.id, nextPages);
-          }
-          await touchActiveProject();
-          setSaveState('saved');
-          notify('success', 'Perspektif ve kırpma ayarları kaydedildi.');
-        }}
-      />
+      {Boolean(editorAdjustPageId) && (
+        <Suspense fallback={null}>
+          <CornerAdjustModal
+            isOpen={Boolean(editorAdjustPageId)}
+            rawBlob={
+              (() => {
+                const p = pages.find((item) => item.id === editorAdjustPageId);
+                return p ? p.rawImageBlob ?? p.ocrImageBlob ?? p.imageBlob : null;
+              })()
+            }
+            initialCorners={
+              pages.find((item) => item.id === editorAdjustPageId)?.corners ?? null
+            }
+            initialFilterEnabled={
+              pages.find((item) => item.id === editorAdjustPageId)?.filterApplied ??
+              false
+            }
+            onCancel={() => setEditorAdjustPageId(null)}
+            onConfirm={async (res) => {
+              const targetId = editorAdjustPageId;
+              setEditorAdjustPageId(null);
+              if (!targetId) return;
+              const target = pagesRef.current.find((p) => p.id === targetId);
+              if (!target) return;
+              setSaveState('saving');
+              const updated: BookPage = {
+                ...target,
+                imageBlob: res.imageBlob,
+                ocrImageBlob: res.ocrImageBlob,
+                thumbnailBlob: res.thumbnailBlob,
+                rawImageBlob: res.rawImageBlob,
+                corners: res.corners,
+                filterApplied: res.filterApplied,
+                width: res.width,
+                height: res.height,
+                updatedAt: Date.now(),
+              };
+              const nextPages = pagesRef.current.map((p) =>
+                p.id === targetId ? updated : p,
+              );
+              pagesRef.current = nextPages;
+              setPages(nextPages);
+              await savePage(updated);
+              if (activeProjectRef.current) {
+                syncSummaryForProject(activeProjectRef.current.id, nextPages);
+              }
+              await touchActiveProject();
+              setSaveState('saved');
+              notify('success', 'Perspektif ve kırpma ayarları kaydedildi.');
+            }}
+          />
+        </Suspense>
+      )}
 
-      <ProjectsModal
-        isOpen={projectsOpen}
-        onClose={() => setProjectsOpen(false)}
-        projects={projects}
-        activeProjectId={activeProject?.id ?? ''}
-        pageCounts={pageCounts}
-        onSelectProject={(id) => {
-          const found = projects.find((p) => p.id === id);
-          if (found) void loadProjectData(found, 'pages');
+      {projectsOpen && (
+        <Suspense fallback={null}>
+          <ProjectsModal
+            isOpen={projectsOpen}
+            onClose={() => setProjectsOpen(false)}
+            projects={projects}
+            activeProjectId={activeProject?.id ?? ''}
+            pageCounts={pageCounts}
+            currentSettings={{
+              activeProjectId: activeProject?.id,
+              defaultOcrMode: ocrMode,
+              defaultSourceLang: sourceLang,
+              defaultTargetLang: targetLang,
+              otaTranscription,
+            }}
+            onSelectProject={(id) => {
+              const found = projects.find((p) => p.id === id);
+              if (found) void loadProjectData(found, 'pages');
+            }}
+            onCreateProject={(title) => void handleCreateProject(title, 'pages')}
+            onDeleteProject={(id) => handleDeleteProject(id)}
+            onLibraryRestored={async () => {
+              const refreshed = await listProjects();
+              setProjects(refreshed);
+              await refreshProjectSummaries(refreshed);
+              const preferredId = getActiveProjectId();
+              const nextActive =
+                refreshed.find((p) => p.id === preferredId) ??
+                refreshed.find((p) => p.id === activeProjectRef.current?.id) ??
+                refreshed[0];
+              if (nextActive) {
+                await loadProjectData(nextActive, nav);
+              }
+            }}
+            onNotify={notify}
+          />
+        </Suspense>
+      )}
+
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsHelpModal
+            isOpen={settingsOpen}
+            onClose={() => setSettingsOpen(false)}
+            defaultOcrMode={ocrMode}
+            onChangeDefaultOcrMode={setOcrMode}
+            onOpenBackup={() => setProjectsOpen(true)}
+            onReplayOnboarding={() => setOnboardingOpen(true)}
+            onNotify={notify}
+          />
+        </Suspense>
+      )}
+
+      {onboardingOpen && (
+        <Suspense fallback={null}>
+          <OnboardingModal
+            isOpen={onboardingOpen}
+            onComplete={() => {
+              setOnboardingCompleted(true);
+              setOnboardingOpen(false);
+            }}
+          />
+        </Suspense>
+      )}
+
+      <ConfirmDialog
+        isOpen={Boolean(pendingConfirm)}
+        title={pendingConfirm?.title ?? ''}
+        description={pendingConfirm?.description ?? ''}
+        confirmLabel={pendingConfirm?.confirmLabel ?? t('action.confirm')}
+        cancelLabel={t('action.cancel')}
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={() => {
+          const action = pendingConfirm?.action;
+          setPendingConfirm(null);
+          if (action) void action();
         }}
-        onCreateProject={(title) => void handleCreateProject(title, 'pages')}
-        onDeleteProject={(id) => void handleDeleteProject(id)}
       />
 
       <ToastBanner toast={toast} onDismiss={() => setToast(null)} />
