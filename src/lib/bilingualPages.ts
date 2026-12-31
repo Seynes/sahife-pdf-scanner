@@ -1,4 +1,12 @@
 import type { BookPage } from '../types';
+import {
+  DEFAULT_SOURCE_LANG,
+  DEFAULT_TARGET_LANG,
+  getLanguageDirection,
+  getLanguageMeta,
+  getTranslationReferenceLabel,
+  type SupportedLanguage,
+} from './languages';
 
 export type ExportPageLayout = 'single' | 'bilingual-inline' | 'alternating-ar-tr';
 
@@ -42,7 +50,11 @@ export interface AlternatingExportAnalysis {
 
 const OCR_MARKER_RE = /\[\?[^\]]*\]|\[okunamadı\]/i;
 
-function resolveOriginalDirection(page: BookPage): 'rtl' | 'ltr' {
+function resolveOriginalDirection(
+  page: BookPage,
+  sourceLang?: SupportedLanguage,
+): 'rtl' | 'ltr' {
+  if (sourceLang) return getLanguageDirection(sourceLang);
   if (page.detectedLanguage === 'tr') return 'ltr';
   if (page.detectedLanguage === 'ar') return 'rtl';
   if (page.blocks.length === 0) return 'rtl';
@@ -122,7 +134,11 @@ export function analyzeAlternatingExport(pages: BookPage[]): AlternatingExportAn
 
 export interface BuildAlternatingOptions {
   bookTitle?: string;
-  /** Tercümesi eksik olan sayfada hiç çeviri yoksa da asıl metin referanslı TR sayfası üretilsin mi? */
+  /** Kaynak dil (varsayılan: 'ar'). */
+  sourceLang?: SupportedLanguage;
+  /** Hedef dil (varsayılan: 'tr'). */
+  targetLang?: SupportedLanguage;
+  /** Tercümesi eksik olan sayfada hiç çeviri yoksa da asıl metin referanslı hedef sayfa üretilsin mi? */
   includeFallbackForMissing?: boolean;
   /** İçeriği tamamen boş kaynak sayfaları atla (boş sayfa üretme). Varsayılan: true. */
   skipEmptyPages?: boolean;
@@ -139,9 +155,14 @@ export function buildAlternatingPages(
 ): RenderedPageSpec[] {
   const {
     bookTitle,
+    sourceLang = DEFAULT_SOURCE_LANG,
+    targetLang = DEFAULT_TARGET_LANG,
     includeFallbackForMissing = true,
     skipEmptyPages = true,
   } = options;
+
+  const srcMeta = getLanguageMeta(sourceLang);
+  const tgtMeta = getLanguageMeta(targetLang);
 
   const sorted = [...pages].sort((a, b) => a.order - b.order);
   const out: RenderedPageSpec[] = [];
@@ -152,8 +173,8 @@ export function buildAlternatingPages(
     if (skipEmptyPages && nonEmptyBlocks.length === 0) continue;
 
     const srcNo = page.order + 1;
-    const origDir = resolveOriginalDirection(page);
-    const origLabel = origDir === 'rtl' ? 'Asıl (AR)' : 'Asıl (TR)';
+    const origDir = resolveOriginalDirection(page, sourceLang);
+    const origLabel = `Asıl (${srcMeta.shortLabel})`;
     const sectionHeading = extractSectionHeading(page);
     const translatedBlockCount = nonEmptyBlocks.filter(
       (b) => Boolean(b.translation && b.translation.trim().length > 0),
@@ -187,9 +208,9 @@ export function buildAlternatingPages(
         sourcePageNumber: srcNo,
         pageNumber: trPageNumber,
         role: 'translation',
-        dir: 'ltr',
-        title: `Sayfa ${srcNo} · Çeviri (TR)`,
-        referenceLabel: `Asıl sayfa ${srcNo}'in Türkçe tercümesi`,
+        dir: tgtMeta.dir,
+        title: `Sayfa ${srcNo} · Çeviri (${tgtMeta.shortLabel})`,
+        referenceLabel: getTranslationReferenceLabel(srcNo, sourceLang, targetLang),
         bookTitle,
         sectionHeading,
         totalBlockCount: nonEmptyBlocks.length,

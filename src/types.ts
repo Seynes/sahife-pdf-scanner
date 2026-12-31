@@ -18,6 +18,20 @@ export type TextDirection = 'ltr' | 'rtl';
 
 export type OcrMode = 'standard' | 'manuscript';
 
+export interface KirikManaEntry {
+  id: string;
+  source: string;
+  meaning: string;
+}
+
+export interface SoruCevapKarti {
+  id: string;
+  soru: string;
+  cevap: string;
+  ilimEtiketi?: string;
+  needsTextReview?: boolean;
+}
+
 export interface OcrBlock {
   id: string;
   type: BlockType;
@@ -26,6 +40,16 @@ export interface OcrBlock {
   text: string;
   translation?: string;
   footnoteMarker?: string;
+  /** İsteğe bağlı kelime/öbek bazlı kırık mâna eşleştirmeleri. */
+  kirikMana?: KirikManaEntry[];
+  /** İsteğe bağlı sarf/nahiv/terkip/irâb notu. */
+  terkipNotu?: string;
+  /** İsteğe bağlı bütünlüklü toplu mâna. */
+  topluMana?: string;
+  /** 12 ilim veya genişletilebilir özel ilim etiketi. */
+  ilimEtiketi?: string;
+  /** İsteğe bağlı blok düzeyi soru-cevap çalışma kartları. */
+  soruCevapKartlari?: SoruCevapKarti[];
 }
 
 export type PageStatus = 'idle' | 'queued' | 'processing' | 'done' | 'error';
@@ -60,6 +84,10 @@ export interface BookPage {
   retries: number;
   detectedLanguage?: DetectedLanguage;
   blocks: OcrBlock[];
+  /** İsteğe bağlı sayfa düzeyi 12 ilim etiketi. */
+  ilimEtiketi?: string;
+  /** İsteğe bağlı sayfa düzeyi soru-cevap çalışma kartları. */
+  soruCevapKartlari?: SoruCevapKarti[];
   translating?: boolean;
   translationError?: string;
   createdAt: number;

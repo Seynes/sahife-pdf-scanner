@@ -3,11 +3,11 @@ import {
   AlertTriangle,
   BookOpen,
   Braces,
+  CheckCircle2,
   Download,
   FileText,
   FileType,
   Loader2,
-  Waves,
   X,
 } from 'lucide-react';
 import {
@@ -16,18 +16,32 @@ import {
   type ExportPageLayout,
 } from '../lib/bilingualPages';
 import { exportToDocx, exportToEpub, exportToPdf } from '../lib/exporters';
-import { buildLibraryJson, exportLibraryJson } from '../lib/libraryExport';
+import {
+  buildExportPrecheckSummary,
+  buildLibraryJson,
+  exportLibraryJson,
+} from '../lib/libraryExport';
+import {
+  buildLanguagePairLabel,
+  DEFAULT_SOURCE_LANG,
+  DEFAULT_TARGET_LANG,
+  getLanguageMeta,
+  type SupportedLanguage,
+} from '../lib/languages';
+import { PAGE_QUALITY_LABELS } from '../lib/pageQuality';
 import type { BookPage, ExportContentMode, ExportFormat } from '../types';
-import { DewarpPanel } from './DewarpPanel';
 
-type ExtendedExportOption = ExportFormat | 'json' | 'dewarp';
+type ExtendedExportOption = ExportFormat | 'json';
 
 interface ExportModalProps {
   isOpen: boolean;
   onClose: () => void;
   projectTitle: string;
+  bookId?: string;
   pages: BookPage[];
   activePageId?: string | null;
+  sourceLang?: SupportedLanguage;
+  targetLang?: SupportedLanguage;
   onApplyDewarpToPage?: (
     pageId: string,
     result: { blob: Blob; width: number; height: number; applyToOcr: boolean },
@@ -39,13 +53,15 @@ export function ExportModal({
   isOpen,
   onClose,
   projectTitle,
+  bookId,
   pages,
-  activePageId,
-  onApplyDewarpToPage,
+  sourceLang = DEFAULT_SOURCE_LANG,
+  targetLang = DEFAULT_TARGET_LANG,
   onNotify,
 }: ExportModalProps) {
   const [selected, setSelected] = useState<ExtendedExportOption>('pdf');
   const [mode, setMode] = useState<ExportContentMode>('original');
+  const [previousNonAltMode, setPreviousNonAltMode] = useState<Exclude<ExportContentMode, 'alternating'>>('original');
   const [includeFallbackForMissing, setIncludeFallbackForMissing] = useState(true);
   const [includePageNumbers, setIncludePageNumbers] = useState(true);
   const [isExporting, setIsExporting] = useState(false);
@@ -63,8 +79,11 @@ export function ExportModal({
     );
     const sampleBlock = readyPages.flatMap((p) => p.blocks).find((b) => b.text.trim().length > 0);
     const analysis = analyzeAlternatingExport(pages);
+    const precheck = buildExportPrecheckSummary(pages);
     const alternatingSpecs = buildAlternatingPages(pages, {
       bookTitle: projectTitle,
+      sourceLang,
+      targetLang,
       includeFallbackForMissing,
       skipEmptyPages: true,
     });
@@ -75,22 +94,21 @@ export function ExportModal({
       translatedPages,
       sampleBlock,
       analysis,
+      precheck,
       alternatingSpecs,
     };
-  }, [pages, projectTitle, includeFallbackForMissing]);
+  }, [pages, projectTitle, sourceLang, targetLang, includeFallbackForMissing]);
 
   if (!isOpen) return null;
 
+  const srcMeta = getLanguageMeta(sourceLang);
+  const tgtMeta = getLanguageMeta(targetLang);
+  const pairLabel = buildLanguagePairLabel(sourceLang, targetLang);
+
   const isDocExport = selected === 'pdf' || selected === 'docx' || selected === 'epub';
-  const canExport =
-    selected === 'dewarp'
-      ? pages.length > 0
-      : selected === 'json'
-        ? pages.length > 0
-        : stats.readyPages.length > 0;
+  const canExport = selected === 'json' ? pages.length > 0 : stats.readyPages.length > 0;
 
   const handleExport = async () => {
-    if (selected === 'dewarp') return;
     if (!canExport) {
       setError('Dışa aktarılacak çözümlenmiş sayfa bulunamadı. Önce OCR işlemini başlatın.');
       return;
@@ -102,7 +120,7 @@ export function ExportModal({
         : mode === 'bilingual'
           ? 'bilingual-inline'
           : 'single';
-    const exportOpts = { includeFallbackForMissing };
+    const exportOpts = { includeFallbackForMissing, sourceLang, targetLang };
 
     setError(null);
     setIsExporting(true);
@@ -117,7 +135,7 @@ export function ExportModal({
         await exportToPdf(projectTitle, pages, mode, includePageNumbers, effectiveLayout, exportOpts);
         onNotify?.('success', `${projectTitle}.pdf indirildi.`);
       } else if (selected === 'json') {
-        exportLibraryJson(projectTitle, pages);
+        exportLibraryJson(projectTitle, pages, sourceLang, bookId);
         onNotify?.('success', `${projectTitle}.sahife.json indirildi.`);
       }
       onClose();
@@ -133,10 +151,11 @@ export function ExportModal({
 
   const jsonPreviewSnippet =
     selected === 'json'
-      ? JSON.stringify(buildLibraryJson(projectTitle, pages.slice(0, 1)), null, 2).slice(
-          0,
-          420,
-        )
+      ? JSON.stringify(
+          buildLibraryJson(projectTitle, pages.slice(0, 1), sourceLang, bookId),
+          null,
+          2,
+        ).slice(0, 420)
       : '';
 
   const options: Array<{
@@ -148,8 +167,7 @@ export function ExportModal({
     { id: 'pdf', label: 'PDF', sub: 'Baskı ve RTL uyumlu A4', icon: FileType },
     { id: 'docx', label: 'DOCX', sub: 'Düzenlenebilir Word', icon: FileText },
     { id: 'epub', label: 'EPUB', sub: 'E-Kitap (RTL/LTR)', icon: BookOpen },
-    { id: 'json', label: 'JSON (Kütüphane)', sub: 'Arama & arşiv şeması', icon: Braces },
-    { id: 'dewarp', label: 'Dewarp (Şerit)', sub: 'Sayfa kavis düzeltme', icon: Waves },
+    { id: 'json', label: 'JSON', sub: 'sahife-library-v1', icon: Braces },
   ];
 
   return (
@@ -185,12 +203,55 @@ export function ExportModal({
 
         {/* Body */}
         <div className="p-5 space-y-5 overflow-y-auto flex-1">
-          {/* 5 Export / Utility Options */}
+          {/* Compact Pre-Export Summary Badge */}
+          <div
+            role="status"
+            className={`flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 rounded-xl border text-xs font-tabular ${
+              stats.precheck.hasWarnings
+                ? 'bg-amber-50 border-amber-200 text-amber-900'
+                : 'bg-[#F5F7F9] border-slate-200 text-slate-700'
+            }`}
+          >
+            {stats.precheck.hasWarnings ? (
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+            ) : (
+              <CheckCircle2 className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+            )}
+            <span className="font-semibold">Ön Kontrol Özeti:</span>
+            <span>{stats.precheck.totalPages} sayfa</span>
+            <span aria-hidden="true">·</span>
+            <span>[okunamadı]: {stats.precheck.unreadableCount}</span>
+            <span aria-hidden="true">·</span>
+            <span>[?kelime]: {stats.precheck.uncertainCount}</span>
+            <span aria-hidden="true">·</span>
+            <span>{stats.precheck.untranslatedBlocks} çevrilmemiş blok</span>
+            {stats.precheck.flaggedPages > 0 ? (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {(['low_res', 'empty_or_unreadable'] as const)
+                    .filter((flag) => stats.precheck.pageQualityCounts[flag] > 0)
+                    .map(
+                      (flag) =>
+                        `${PAGE_QUALITY_LABELS[flag]}: ${stats.precheck.pageQualityCounts[flag]}`,
+                    )
+                    .join(' · ')}
+                </span>
+              </>
+            ) : (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-teal-700">Kalite uyarısı yok</span>
+              </>
+            )}
+          </div>
+
+          {/* 4 Export Formats */}
           <div className="space-y-2">
             <label className="block text-xs font-semibold text-slate-700">
-              Biçim veya Araç Seçin
+              Dışa Aktarma Biçimi
             </label>
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               {options.map((opt) => {
                 const Icon = opt.icon;
                 const active = selected === opt.id;
@@ -202,7 +263,7 @@ export function ExportModal({
                       setSelected(opt.id);
                       setError(null);
                     }}
-                    className={`min-h-[82px] p-3 rounded-xl border text-left transition-colors flex flex-col justify-between ${
+                    className={`min-h-[80px] p-3 rounded-xl border text-left transition-colors flex flex-col justify-between ${
                       active
                         ? 'border-teal-700 bg-teal-50/70 text-[#0F2540]'
                         : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'
@@ -227,67 +288,79 @@ export function ExportModal({
             </div>
           </div>
 
-          {/* Dewarp Real Interactive Panel */}
-          {selected === 'dewarp' ? (
-            <DewarpPanel
-              pages={pages}
-              initialPageId={activePageId}
-              onApplyToPage={onApplyDewarpToPage}
-              onNotify={onNotify}
-            />
-          ) : (
-            <>
-              {/* Document Content Mode (PDF / DOCX / EPUB) */}
-              {isDocExport && (
-                <div className="space-y-2">
-                  <label className="block text-xs font-semibold text-slate-700">
-                    Metin İçeriği
-                  </label>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
-                    {[
-                      {
-                        id: 'original' as const,
-                        title: 'Asıl Metin',
-                        desc: 'Birebir OCR ve RTL düzeni',
-                      },
-                      {
-                        id: 'translation' as const,
-                        title: 'Türkçe Çeviri',
-                        desc: `${stats.translatedPages.length} sayfa çevrildi`,
-                      },
-                      {
-                        id: 'bilingual' as const,
-                        title: 'İki Dilli (Alt Alta)',
-                        desc: 'Blok altında çeviri',
-                      },
-                      {
-                        id: 'alternating' as const,
-                        title: 'Alternatif AR / TR',
-                        desc: `Sıralı sayfalar (${stats.alternatingSpecs.length} sf.)`,
-                      },
-                    ].map((item) => {
-                      const active = mode === item.id;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => setMode(item.id)}
-                          className={`p-3 rounded-xl border text-left transition-colors ${
-                            active
-                              ? 'border-teal-700 bg-teal-50/70'
-                              : 'border-slate-200 bg-white hover:border-slate-300'
-                          }`}
-                        >
-                          <div className="text-xs font-semibold text-slate-900">
-                            {item.title}
-                          </div>
-                          <div className="text-[11px] text-slate-500 mt-0.5">
-                            {item.desc}
-                          </div>
-                        </button>
-                      );
-                    })}
+          {/* Document Content Mode (PDF / DOCX / EPUB) */}
+          {isDocExport && (
+            <div className="space-y-2.5">
+              {/* Single-row Kaynak -> Hedef Alternating Switch */}
+              <label className="flex items-center justify-between gap-3 px-3.5 py-3 rounded-xl border border-teal-200 bg-teal-50/50 cursor-pointer">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-[#0F2540]">
+                    Arka Arka ({pairLabel})
                   </div>
+                  <div className="text-[11px] text-slate-600">
+                    Her kaynak için önce {srcMeta.label} ({srcMeta.dir.toUpperCase()}), ardından {tgtMeta.label} ({tgtMeta.dir.toUpperCase()}) sayfası üretir
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={mode === 'alternating'}
+                  onChange={(e) => {
+                    if (e.target.checked) {
+                      if (mode !== 'alternating') setPreviousNonAltMode(mode);
+                      setMode('alternating');
+                    } else {
+                      setMode(previousNonAltMode);
+                    }
+                  }}
+                  className="w-5 h-5 accent-teal-700 rounded shrink-0"
+                />
+              </label>
+
+              {mode !== 'alternating' && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {[
+                    {
+                      id: 'original' as const,
+                      title: 'Asıl Metin',
+                      desc: 'Birebir OCR ve RTL düzeni',
+                    },
+                    {
+                      id: 'translation' as const,
+                      title: `${tgtMeta.label} Çeviri`,
+                      desc: `${stats.translatedPages.length} sayfa çevrildi`,
+                    },
+                    {
+                      id: 'bilingual' as const,
+                      title: 'İki Dilli (Alt Alta)',
+                      desc: 'Blok altında çeviri',
+                    },
+                  ].map((item) => {
+                    const active = mode === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setMode(item.id);
+                          setPreviousNonAltMode(item.id);
+                        }}
+                        className={`p-3 rounded-xl border text-left transition-colors ${
+                          active
+                            ? 'border-teal-700 bg-teal-50/70'
+                            : 'border-slate-200 bg-white hover:border-slate-300'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold text-slate-900">
+                          {item.title}
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">
+                          {item.desc}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
                   {mode === 'alternating' && (
                     <div className="pt-1 space-y-2.5">
@@ -444,13 +517,13 @@ export function ExportModal({
                 {selected === 'json' && (
                   <p className="text-[11px] text-slate-600 leading-relaxed">
                     <span className="font-semibold">sahife-library-v1</span> şemasında
+                    harekeli asıl metin (<code className="font-tabular">text</code>),
                     harekesiz arama kopyası (<code className="font-tabular">normalizedText</code>),
-                    konum bilgileri ve ayrı Türkçe çeviri alanları yer alır.
+                    <code className="font-tabular">footnoteMarker</code> ve{' '}
+                    <code className="font-tabular">pageQuality</code> bayrakları korunur.
                   </p>
                 )}
               </div>
-            </>
-          )}
 
           {error && (
             <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
@@ -466,33 +539,31 @@ export function ExportModal({
             onClick={onClose}
             className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
           >
-            {selected === 'dewarp' ? 'Kapat' : 'Vazgeç'}
+            Vazgeç
           </button>
 
-          {selected !== 'dewarp' && (
-            <button
-              type="button"
-              disabled={isExporting || !canExport}
-              onClick={() => void handleExport()}
-              className="min-h-[44px] px-5 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-xs font-semibold text-white flex items-center gap-2 transition-colors whitespace-nowrap"
-            >
-              {isExporting ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Hazırlanıyor...</span>
-                </>
-              ) : (
-                <>
-                  <Download className="w-4 h-4" />
-                  <span>
-                    {selected === 'json'
-                      ? 'JSON İndir'
-                      : `${selected.toUpperCase()} İndir`}
-                  </span>
-                </>
-              )}
-            </button>
-          )}
+          <button
+            type="button"
+            disabled={isExporting || !canExport}
+            onClick={() => void handleExport()}
+            className="min-h-[44px] px-5 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-xs font-semibold text-white flex items-center gap-2 transition-colors whitespace-nowrap"
+          >
+            {isExporting ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Hazırlanıyor...</span>
+              </>
+            ) : (
+              <>
+                <Download className="w-4 h-4" />
+                <span>
+                  {selected === 'json'
+                    ? 'JSON İndir'
+                    : `${selected.toUpperCase()} İndir`}
+                </span>
+              </>
+            )}
+          </button>
         </div>
       </div>
     </div>

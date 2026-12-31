@@ -22,6 +22,12 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import {
+  DEFAULT_SOURCE_LANG,
+  DEFAULT_TARGET_LANG,
+  getLanguageMeta,
+  type SupportedLanguage,
+} from '../lib/languages';
 import { getPageQualityFlags, PAGE_QUALITY_LABELS } from '../lib/pageQuality';
 import type { VisualFilterOptions, VisualFilterPreset } from '../lib/visualFilters';
 import type {
@@ -33,6 +39,7 @@ import type {
 } from '../types';
 import { BlobImage } from './BlobImage';
 import { DewarpPanel } from './DewarpPanel';
+import { MedreseWorkshopPanel } from './MedreseWorkshopPanel';
 
 interface SideBySideEditorProps {
   pages: BookPage[];
@@ -40,6 +47,7 @@ interface SideBySideEditorProps {
   onSelectPage: (pageId: string) => void;
   onBackToGrid: () => void;
   onUpdateBlocks: (pageId: string, blocks: OcrBlock[]) => void;
+  onUpdatePage?: (pageId: string, patch: Partial<BookPage>) => void;
   onRotatePage: (pageId: string) => void;
   onMovePage?: (fromIndex: number, toIndex: number) => void;
   onDeletePage?: (pageId: string) => void;
@@ -53,6 +61,10 @@ interface SideBySideEditorProps {
   ) => Promise<void> | void;
   onRunOcrForPage: (pageId: string) => void;
   onTranslatePage: (pageId: string) => void;
+  sourceLang?: SupportedLanguage;
+  targetLang?: SupportedLanguage;
+  otaTranscription?: boolean;
+  onToggleOtaTranscription?: (enabled: boolean) => void;
   onNotify?: (tone: 'success' | 'error' | 'info', text: string) => void;
 }
 
@@ -80,6 +92,7 @@ export function SideBySideEditor({
   onSelectPage,
   onBackToGrid,
   onUpdateBlocks,
+  onUpdatePage,
   onRotatePage,
   onMovePage,
   onDeletePage,
@@ -90,15 +103,21 @@ export function SideBySideEditor({
   onApplyDewarpToPage,
   onRunOcrForPage,
   onTranslatePage,
+  sourceLang = DEFAULT_SOURCE_LANG,
+  targetLang = DEFAULT_TARGET_LANG,
+  otaTranscription = true,
+  onToggleOtaTranscription,
   onNotify,
 }: SideBySideEditorProps) {
+  const srcMeta = getLanguageMeta(sourceLang);
+  const tgtMeta = getLanguageMeta(targetLang);
   const [zoom, setZoom] = useState(1);
   const [mobilePane, setMobilePane] = useState<'split' | 'photo' | 'text'>('split');
   const [textViewMode, setTextViewMode] = useState<'original' | 'translation' | 'both'>('both');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // Filter / Tone Adjustment Panel
-  const [showFilterPanel, setShowFilterPanel] = useState(false);
+  // Single "Gelişmiş" Drawer (Dewarp + Görsel Filtre + Kalite Uyarıları)
+  const [showAdvancedDrawer, setShowAdvancedDrawer] = useState(false);
   const [filterPreset, setFilterPreset] = useState<VisualFilterPreset>('color');
   const [brightness, setBrightness] = useState(0);
   const [contrast, setContrast] = useState(0);
@@ -137,6 +156,17 @@ export function SideBySideEditor({
   const hasPrev = pageNumber > 1;
   const hasNext = pageNumber < pages.length;
 
+  // 100+ sayfalık kitaplarda yan panelde yalnızca aktif sayfa çevresini DOM'da tut
+  const THUMB_WINDOW_RADIUS = 10;
+  const useThumbWindow = pages.length > 25;
+  const windowStart = useThumbWindow
+    ? Math.max(0, pageIdx - THUMB_WINDOW_RADIUS)
+    : 0;
+  const windowEnd = useThumbWindow
+    ? Math.min(pages.length, pageIdx + THUMB_WINDOW_RADIUS + 1)
+    : pages.length;
+  const visibleSidebarPages = pages.slice(windowStart, windowEnd);
+
   const hasTranslations = page.blocks.some((b) =>
     Boolean(b.translation && b.translation.trim()),
   );
@@ -149,6 +179,7 @@ export function SideBySideEditor({
     0,
   );
   const qualityFlags = getPageQualityFlags(page);
+  const warningCount = unreadableCount + uncertainCount + qualityFlags.length;
 
   const copyText = async (text: string, key: string, label: string) => {
     try {
@@ -314,8 +345,13 @@ export function SideBySideEditor({
 
           <button
             type="button"
-            disabled={page.translating || page.blocks.length === 0}
+            disabled={page.translating || page.status === 'processing'}
             onClick={() => onTranslatePage(page.id)}
+            title={
+              page.blocks.length === 0
+                ? 'Metin yok: önce OCR çalıştırılıp ardından çevrilir'
+                : undefined
+            }
             className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-45 text-xs font-semibold text-white flex items-center gap-1.5 transition-colors whitespace-nowrap"
           >
             {page.translating ? (
@@ -323,7 +359,7 @@ export function SideBySideEditor({
             ) : (
               <Languages className="w-3.5 h-3.5" />
             )}
-            <span>Türkçeye Çevir</span>
+            <span>{targetLang === 'tr' ? 'Türkçeye Çevir' : `${tgtMeta.shortLabel} Çevir`}</span>
           </button>
         </div>
       </div>
@@ -349,7 +385,18 @@ export function SideBySideEditor({
             )}
           </div>
 
-          {pages.map((item, idx) => {
+          {useThumbWindow && windowStart > 0 && (
+            <button
+              type="button"
+              onClick={() => onSelectPage(pages[Math.max(0, windowStart - 1)].id)}
+              className="w-full py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-[10px] font-semibold text-slate-700 font-tabular"
+            >
+              ↑ 1–{windowStart}
+            </button>
+          )}
+
+          {visibleSidebarPages.map((item, offset) => {
+            const idx = windowStart + offset;
             const active = item.id === page.id;
             return (
               <div key={item.id} className="space-y-1">
@@ -412,6 +459,16 @@ export function SideBySideEditor({
               </div>
             );
           })}
+
+          {useThumbWindow && windowEnd < pages.length && (
+            <button
+              type="button"
+              onClick={() => onSelectPage(pages[windowEnd].id)}
+              className="w-full py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-[10px] font-semibold text-slate-700 font-tabular"
+            >
+              ↓ {windowEnd + 1}–{pages.length}
+            </button>
+          )}
         </aside>
 
         {/* Center + Right Split */}
@@ -473,28 +530,22 @@ export function SideBySideEditor({
                 )}
                 <button
                   type="button"
-                  onClick={() => setDewarpOpen(true)}
-                  className="min-h-[34px] px-2 rounded-lg hover:bg-teal-50 text-slate-700 hover:text-teal-800 text-xs font-medium flex items-center gap-1"
-                  title="Dewarp (Şerit kavis düzeltme)"
+                  onClick={() => setShowAdvancedDrawer((v) => !v)}
+                  className={`min-h-[34px] px-2.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                    showAdvancedDrawer || page.filterApplied
+                      ? 'bg-teal-50 text-teal-800 border border-teal-200'
+                      : 'hover:bg-slate-200/70 text-slate-700'
+                  }`}
+                  title="Gelişmiş: Kalite uyarıları, Dewarp ve görsel filtreler"
                 >
-                  <Waves className="w-3.5 h-3.5 text-teal-700" />
-                  <span className="hidden sm:inline">Dewarp</span>
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>Gelişmiş</span>
+                  {warningCount > 0 && (
+                    <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-amber-100 text-amber-900 text-[10px] font-bold font-tabular flex items-center justify-center">
+                      {warningCount}
+                    </span>
+                  )}
                 </button>
-                {onApplyVisualFilter && (
-                  <button
-                    type="button"
-                    onClick={() => setShowFilterPanel((v) => !v)}
-                    className={`min-h-[34px] px-2 rounded-lg text-xs font-medium flex items-center gap-1 transition-colors ${
-                      showFilterPanel || page.filterApplied
-                        ? 'bg-teal-50 text-teal-800 border border-teal-200'
-                        : 'hover:bg-slate-200/70 text-slate-700'
-                    }`}
-                    title="Filtre, parlaklık ve kontrast (OCR daima filtresiz renkli görseli kullanır)"
-                  >
-                    <SlidersHorizontal className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Filtre</span>
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={() => onRetakePage(page.id)}
@@ -507,87 +558,166 @@ export function SideBySideEditor({
               </div>
             </div>
 
-            {/* Expandable Real Filter / Brightness / Contrast Bar */}
-            {showFilterPanel && onApplyVisualFilter && (
-              <div className="px-3.5 py-3 border-b border-slate-200 bg-white space-y-2.5 shrink-0">
-                <div className="grid grid-cols-4 gap-1.5">
-                  {(
-                    [
-                      { id: 'color', label: 'Renkli' },
-                      { id: 'enhance', label: 'Belge Net' },
-                      { id: 'grayscale', label: 'Gri' },
-                      { id: 'bw', label: 'Siyah-Beyaz' },
-                    ] as Array<{ id: VisualFilterPreset; label: string }>
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      disabled={isApplyingFilter}
-                      onClick={() => {
-                        setFilterPreset(opt.id);
-                        void applyFilter(opt.id, brightness, contrast);
-                      }}
-                      className={`min-h-[34px] px-2 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                        filterPreset === opt.id
-                          ? 'bg-[#0F2540] text-white'
-                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
+            {/* Single Collapsible "Gelişmiş" Drawer: Quality + Dewarp + Display Filters */}
+            {showAdvancedDrawer && (
+              <div className="px-3.5 py-3 border-b border-slate-200 bg-white space-y-3 shrink-0">
+                {/* 1. Grounded Quality Summary */}
+                <div
+                  className={`p-2.5 rounded-xl border text-xs flex items-start gap-2 ${
+                    warningCount > 0
+                      ? 'bg-amber-50 border-amber-200 text-amber-900'
+                      : 'bg-teal-50/70 border-teal-200 text-teal-900'
+                  }`}
+                >
+                  {warningCount > 0 ? (
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700 mt-0.5" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 shrink-0 text-teal-700 mt-0.5" />
+                  )}
+                  <span className="leading-snug">
+                    {warningCount === 0
+                      ? 'Belirsiz veya okunamayan işaret tespit edilmedi.'
+                      : [
+                          unreadableCount > 0 ? `${unreadableCount} [okunamadı]` : '',
+                          uncertainCount > 0 ? `${uncertainCount} [?şüpheli]` : '',
+                          ...qualityFlags.map((f) => PAGE_QUALITY_LABELS[f]),
+                        ]
+                          .filter(Boolean)
+                          .join(' · ') + ' — fotoğraftan doğrulayabilirsiniz.'}
+                  </span>
                 </div>
-                <div className="grid grid-cols-2 gap-3 text-[11px] text-slate-600">
-                  <label className="space-y-1">
-                    <div className="flex justify-between font-tabular">
-                      <span>Parlaklık</span>
-                      <span className="font-semibold text-slate-900">
-                        {brightness > 0 ? `+${brightness}` : brightness}
-                      </span>
+
+                {/* 2. Dewarp Action */}
+                <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl border border-slate-200 bg-[#F5F7F9]">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[#0F2540]">
+                      Dewarp (Şerit Kavis Düzeltme)
                     </div>
-                    <input
-                      type="range"
-                      min={-50}
-                      max={50}
-                      step={5}
-                      value={brightness}
-                      onChange={(e) => setBrightness(Number(e.target.value))}
-                      onMouseUp={() => void applyFilter(filterPreset, brightness, contrast)}
-                      onTouchEnd={() => void applyFilter(filterPreset, brightness, contrast)}
-                      className="w-full accent-teal-700"
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <div className="flex justify-between font-tabular">
-                      <span>Kontrast</span>
-                      <span className="font-semibold text-slate-900">
-                        {contrast > 0 ? `+${contrast}` : contrast}
-                      </span>
+                    <div className="text-[11px] text-slate-500">
+                      Kenar kesmesiz, çift yönlü · OCR kopyasını varsayılan olarak değiştirmez
                     </div>
-                    <input
-                      type="range"
-                      min={-50}
-                      max={50}
-                      step={5}
-                      value={contrast}
-                      onChange={(e) => setContrast(Number(e.target.value))}
-                      onMouseUp={() => void applyFilter(filterPreset, brightness, contrast)}
-                      onTouchEnd={() => void applyFilter(filterPreset, brightness, contrast)}
-                      className="w-full accent-teal-700"
-                    />
-                  </label>
-                </div>
-                <div className="flex items-center justify-between text-[11px] text-slate-500">
-                  <span>OCR her zaman filtresiz renkli kopyayı kullanır.</span>
+                  </div>
                   <button
                     type="button"
-                    disabled={isApplyingFilter}
-                    onClick={() => void applyFilter(filterPreset, brightness, contrast)}
-                    className="text-teal-700 font-semibold hover:underline whitespace-nowrap"
+                    onClick={() => setDewarpOpen(true)}
+                    className="min-h-[34px] px-3 rounded-lg bg-[#0F2540] hover:bg-[#163459] text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
                   >
-                    {isApplyingFilter ? 'Uygulanıyor...' : 'Uygula'}
+                    <Waves className="w-3.5 h-3.5 text-teal-300" />
+                    <span>Aç</span>
                   </button>
                 </div>
+
+                {/* 2b. Transcription & Script Fine-Tuning (collapsed inside Gelişmiş drawer) */}
+                {onToggleOtaTranscription && (
+                  <label className="flex items-center justify-between gap-2 p-2.5 rounded-xl border border-slate-200 bg-[#F5F7F9] cursor-pointer">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-[#0F2540]">
+                        Osmanlıca (OTA) transkripsiyon + çeviri
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        Aktif çift: {srcMeta.shortLabel} → {tgtMeta.shortLabel}. Açıkken asıla sadık transkripsiyon korunarak çeviri yapılır.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={otaTranscription}
+                      onChange={(e) => onToggleOtaTranscription(e.target.checked)}
+                      className="w-4 h-4 accent-teal-700 rounded shrink-0"
+                    />
+                  </label>
+                )}
+
+                {/* 2c. Classic Medrese Study Workshop (Kırık Mana, Terkip, Toplu Mana, Soru-Cevap) */}
+                <MedreseWorkshopPanel
+                  page={page}
+                  onUpdateBlock={updateSingleBlock}
+                  onUpdatePage={onUpdatePage}
+                  onNotify={onNotify}
+                />
+
+                {/* 3. Display-only Visual Filters */}
+                {onApplyVisualFilter && (
+                  <div className="space-y-2.5 pt-1">
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {(
+                        [
+                          { id: 'color', label: 'Renkli' },
+                          { id: 'enhance', label: 'Belge Net' },
+                          { id: 'grayscale', label: 'Gri' },
+                          { id: 'bw', label: 'Siyah-Beyaz' },
+                        ] as Array<{ id: VisualFilterPreset; label: string }>
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={isApplyingFilter}
+                          onClick={() => {
+                            setFilterPreset(opt.id);
+                            void applyFilter(opt.id, brightness, contrast);
+                          }}
+                          className={`min-h-[34px] px-2 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                            filterPreset === opt.id
+                              ? 'bg-[#0F2540] text-white'
+                              : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="grid grid-cols-2 gap-3 text-[11px] text-slate-600">
+                      <label className="space-y-1">
+                        <div className="flex justify-between font-tabular">
+                          <span>Parlaklık</span>
+                          <span className="font-semibold text-slate-900">
+                            {brightness > 0 ? `+${brightness}` : brightness}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-50}
+                          max={50}
+                          step={5}
+                          value={brightness}
+                          onChange={(e) => setBrightness(Number(e.target.value))}
+                          onMouseUp={() => void applyFilter(filterPreset, brightness, contrast)}
+                          onTouchEnd={() => void applyFilter(filterPreset, brightness, contrast)}
+                          className="w-full accent-teal-700"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <div className="flex justify-between font-tabular">
+                          <span>Kontrast</span>
+                          <span className="font-semibold text-slate-900">
+                            {contrast > 0 ? `+${contrast}` : contrast}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-50}
+                          max={50}
+                          step={5}
+                          value={contrast}
+                          onChange={(e) => setContrast(Number(e.target.value))}
+                          onMouseUp={() => void applyFilter(filterPreset, brightness, contrast)}
+                          onTouchEnd={() => void applyFilter(filterPreset, brightness, contrast)}
+                          className="w-full accent-teal-700"
+                        />
+                      </label>
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-slate-500">
+                      <span>OCR her zaman filtresiz renkli kopyayı kullanır.</span>
+                      <button
+                        type="button"
+                        disabled={isApplyingFilter}
+                        onClick={() => void applyFilter(filterPreset, brightness, contrast)}
+                        className="text-teal-700 font-semibold hover:underline whitespace-nowrap"
+                      >
+                        {isApplyingFilter ? 'Uygulanıyor...' : 'Uygula'}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -602,6 +732,7 @@ export function SideBySideEditor({
                 <BlobImage
                   blob={page.imageBlob}
                   alt={`Sayfa ${pageNumber} taraması`}
+                  observeVisibility={false}
                   className="w-full h-auto rounded-lg shadow-sm border border-slate-200 bg-white"
                 />
               </div>
@@ -646,33 +777,7 @@ export function SideBySideEditor({
               )}
             </div>
 
-            {/* Grounded Visual Reliability Indicator */}
-            {page.status === 'done' && page.blocks.length > 0 && (
-              <div
-                className={`p-3 rounded-xl border text-xs flex items-center gap-2 ${
-                  unreadableCount > 0 || uncertainCount > 0 || qualityFlags.length > 0
-                    ? 'bg-amber-50 border-amber-200 text-amber-900'
-                    : 'bg-teal-50/70 border-teal-200 text-teal-900'
-                }`}
-              >
-                {unreadableCount > 0 || uncertainCount > 0 || qualityFlags.length > 0 ? (
-                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700" />
-                ) : (
-                  <CheckCircle2 className="w-4 h-4 shrink-0 text-teal-700" />
-                )}
-                <span>
-                  {unreadableCount === 0 && uncertainCount === 0 && qualityFlags.length === 0
-                    ? 'Belirsiz veya okunamayan işaret tespit edilmedi.'
-                    : [
-                        unreadableCount > 0 ? `${unreadableCount} [okunamadı]` : '',
-                        uncertainCount > 0 ? `${uncertainCount} [?şüpheli]` : '',
-                        ...qualityFlags.map((f) => PAGE_QUALITY_LABELS[f]),
-                      ]
-                        .filter(Boolean)
-                        .join(' · ') + ' — fotoğraftan doğrulayabilirsiniz.'}
-                </span>
-              </div>
-            )}
+            {/* Quality warnings are consolidated inside the "Gelişmiş" drawer above */}
 
             {page.status === 'error' && (
               <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 flex items-center justify-between gap-3">

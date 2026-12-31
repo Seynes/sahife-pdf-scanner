@@ -23,7 +23,22 @@ import { PageGrid } from './components/PageGrid';
 import { ProjectsModal } from './components/ProjectsModal';
 import { SideBySideEditor } from './components/SideBySideEditor';
 import { ToastBanner, type ToastMessage } from './components/ToastBanner';
+import { parseSahifeLibraryJson } from './lib/adabKitaplikAdapter';
 import { processImageBlob } from './lib/imageUtils';
+import {
+  convertAdabBookToBookPages,
+  formatImportErrorMessage,
+  resolveImportedProjectId,
+  resolveImportFileKind,
+} from './lib/importUtils';
+import { ArrowLeftRight } from 'lucide-react';
+import {
+  DEFAULT_SOURCE_LANG,
+  DEFAULT_TARGET_LANG,
+  getLanguageMeta,
+  SUPPORTED_LANGUAGES,
+  type SupportedLanguage,
+} from './lib/languages';
 import {
   runParallelOcrQueue,
   runParallelTranslationQueue,
@@ -34,6 +49,7 @@ import {
   deletePageById,
   deleteProject,
   getActiveProjectId,
+  getProjectSummaryFromDb,
   listPagesForProject,
   listProjects,
   savePage,
@@ -119,6 +135,9 @@ export default function App() {
 
   // Import & Processing States
   const [ocrMode, setOcrMode] = useState<OcrMode>('standard');
+  const [sourceLang, setSourceLang] = useState<SupportedLanguage>(DEFAULT_SOURCE_LANG);
+  const [targetLang, setTargetLang] = useState<SupportedLanguage>(DEFAULT_TARGET_LANG);
+  const [otaTranscription, setOtaTranscription] = useState<boolean>(true);
   const [importStatus, setImportStatus] = useState<string | null>(null);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [isBatchOcrRunning, setIsBatchOcrRunning] = useState(false);
@@ -141,8 +160,7 @@ export default function App() {
     const summaries: Record<string, ProjectSummary> = {};
     const counts: Record<string, number> = {};
     for (const p of projList) {
-      const pPages = await listPagesForProject(p.id);
-      const summary = summarizePages(pPages);
+      const summary = await getProjectSummaryFromDb(p.id);
       summaries[p.id] = summary;
       counts[p.id] = summary.pageCount;
     }
@@ -472,11 +490,19 @@ export default function App() {
   );
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []);
-    e.target.value = '';
-    if (files.length === 0) return;
+    const inputEl = e.currentTarget;
+    const files = Array.from(inputEl.files ?? []);
+    if (files.length === 0) {
+      inputEl.value = '';
+      return;
+    }
 
     setGlobalError(null);
+    const PDF_FLUSH_BATCH = 4;
+    let totalAdded = 0;
+    let pdfAdded = 0;
+    let importedJsonProject: BookProject | null = null;
+    const fileErrors: string[] = [];
     const collected: Array<{
       imageBlob: Blob;
       ocrImageBlob?: Blob;
@@ -485,41 +511,198 @@ export default function App() {
       height: number;
     }> = [];
 
+    const ensureActiveProject = async (): Promise<BookProject> => {
+      if (activeProjectRef.current) return activeProjectRef.current;
+      const now = Date.now();
+      const created: BookProject = {
+        id: createId('book'),
+        title: 'Yeni Kitap',
+        createdAt: now,
+        updatedAt: now,
+      };
+      await saveProject(created);
+      activeProjectRef.current = created;
+      setActiveProject(created);
+      setActiveProjectId(created.id);
+      setProjects((prev) => [created, ...prev]);
+      return created;
+    };
+
+    const flushCollected = async () => {
+      if (collected.length === 0) return;
+      await ensureActiveProject();
+      const batch = collected.splice(0, collected.length);
+      const saved = await appendNewPages(batch);
+      totalAdded += saved.length;
+    };
+
     try {
+      const resolvedFiles: Array<{
+        file: File;
+        displayName: string;
+        kind: 'json' | 'pdf' | 'image';
+      }> = [];
+
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
-        const isPdf =
-          file.type === 'application/pdf' ||
-          file.name.toLowerCase().endsWith('.pdf');
+        const displayName = file.name || `Dosya ${i + 1}`;
+        if (file.size === 0) {
+          fileErrors.push(
+            `${displayName}: Dosya boş (0 bayt). Dosyanın cihaza indirildiğinden emin olun.`,
+          );
+          continue;
+        }
+        const kind = await resolveImportFileKind(file);
+        if (kind === 'unsupported') {
+          fileErrors.push(
+            `${displayName}: Desteklenmeyen dosya türü (görsel, PDF veya .sahife.json seçin).`,
+          );
+          continue;
+        }
+        resolvedFiles.push({ file, displayName, kind });
+      }
 
-        if (isPdf) {
-          setImportStatus(`PDF okunuyor: ${file.name}...`);
-          const pdfPages = await renderPdfToPageImages(file, (curr, total) => {
-            setImportStatus(
-              `PDF aktarılıyor (${file.name}): Sayfa ${curr} / ${total}`,
+      // Çoklu seçimde görsel/PDF sayfaları önce mevcut/yeni belgeye işlenir;
+      // ardından her .sahife.json paketi kendi bookId'si ile ayrı proje olarak açılır.
+      const mediaFiles = resolvedFiles.filter((f) => f.kind !== 'json');
+      const jsonFiles = resolvedFiles.filter((f) => f.kind === 'json');
+      const usedJsonBookIds = new Set<string>();
+      const importWarnings: string[] = [];
+
+      for (let i = 0; i < mediaFiles.length; i++) {
+        const { file, displayName, kind } = mediaFiles[i];
+        try {
+          if (kind === 'pdf') {
+            setImportStatus(`PDF okunuyor: ${displayName}...`);
+            let renderedForFile = 0;
+            await renderPdfToPageImages(
+              file,
+              (curr, total) => {
+                setImportStatus(
+                  `PDF aktarılıyor (${displayName}): Sayfa ${curr} / ${total}`,
+                );
+              },
+              undefined,
+              {
+                skipCollect: true,
+                onPageRendered: async (page) => {
+                  renderedForFile++;
+                  collected.push({ ...page, ocrImageBlob: page.imageBlob });
+                  if (collected.length >= PDF_FLUSH_BATCH) {
+                    await flushCollected();
+                  }
+                },
+                onPageError: (_pageNum, message) => {
+                  fileErrors.push(`${displayName} — ${message}`);
+                },
+              },
             );
-          });
-          collected.push(...pdfPages);
-        } else if (file.type.startsWith('image/')) {
-          setImportStatus(`Fotoğraf hazırlanıyor (${i + 1} / ${files.length})...`);
-          const processed = await processImageBlob(file);
-          collected.push({ ...processed, ocrImageBlob: processed.imageBlob });
+            await flushCollected();
+            pdfAdded += renderedForFile;
+          } else {
+            setImportStatus(`Fotoğraf hazırlanıyor (${i + 1} / ${mediaFiles.length})...`);
+            const processed = await processImageBlob(file);
+            collected.push({ ...processed, ocrImageBlob: processed.imageBlob });
+            if (collected.length >= PDF_FLUSH_BATCH) {
+              await flushCollected();
+            }
+          }
+        } catch (fileErr) {
+          fileErrors.push(formatImportErrorMessage(fileErr, displayName));
         }
       }
 
-      if (collected.length > 0) {
-        await appendNewPages(collected);
+      await flushCollected();
+
+      for (const { file, displayName } of jsonFiles) {
+        try {
+          setImportStatus(`Sahife paketi okunuyor: ${displayName}...`);
+          const rawText = await file.text();
+          const book = parseSahifeLibraryJson(rawText, {
+            fallbackSource: displayName,
+          });
+          if (book.pages.length === 0) {
+            throw new Error('Pakette içe aktarılacak sayfa bulunmuyor.');
+          }
+          const { projectId: targetProjectId, warning: idWarning } =
+            resolveImportedProjectId(book.bookId, usedJsonBookIds);
+          if (idWarning) {
+            importWarnings.push(`${displayName}: ${idWarning}`);
+          }
+          for (const w of book.warnings) {
+            importWarnings.push(`${displayName}: ${w}`);
+          }
+
+          const now = Date.now();
+          const newProj: BookProject = {
+            id: targetProjectId,
+            title: book.title,
+            createdAt: now,
+            updatedAt: now,
+          };
+          const importedPages = convertAdabBookToBookPages(
+            book,
+            targetProjectId,
+            0,
+          );
+          await saveProject(newProj);
+          await savePagesBatch(importedPages);
+
+          setProjects((prev) => [newProj, ...prev.filter((p) => p.id !== newProj.id)]);
+          setActiveProject(newProj);
+          activeProjectRef.current = newProj;
+          setActiveProjectId(newProj.id);
+          pagesRef.current = importedPages;
+          setPages(importedPages);
+          setSelectedPageId(importedPages[0]?.id ?? null);
+          syncSummaryForProject(newProj.id, importedPages);
+          importedJsonProject = newProj;
+          totalAdded += importedPages.length;
+        } catch (fileErr) {
+          fileErrors.push(formatImportErrorMessage(fileErr, displayName));
+        }
+      }
+
+      if (importedJsonProject) {
+        setNav('editor');
+        notify(
+          'success',
+          `"${importedJsonProject.title}" (${pagesRef.current.length} sayfa) içe aktarıldı.`,
+        );
+      } else if (totalAdded > 0) {
         if (nav === 'home') setNav('pages');
-        notify('success', `${collected.length} sayfa belgeye eklendi.`);
+        if (pdfAdded > 0) {
+          const modeLabel = ocrMode === 'manuscript' ? 'El Yazması' : 'Standart';
+          notify(
+            'success',
+            `${totalAdded} sayfa eklendi. Çeviri için OCR (${modeLabel}) çalıştırabilirsiniz.`,
+          );
+        } else {
+          notify('success', `${totalAdded} sayfa belgeye eklendi.`);
+        }
+      }
+
+      if (fileErrors.length > 0) {
+        const combined = fileErrors[0] + (fileErrors.length > 1 ? ` (+${fileErrors.length - 1} hata)` : '');
+        setGlobalError(combined);
+        notify('error', combined);
+      } else if (importWarnings.length > 0) {
+        const combined =
+          importWarnings[0] +
+          (importWarnings.length > 1 ? ` (+${importWarnings.length - 1} uyarı)` : '');
+        setGlobalError(combined);
+      } else if (totalAdded === 0) {
+        const emptyMsg = 'İçe aktarılacak geçerli dosya veya sayfa bulunamadı.';
+        setGlobalError(emptyMsg);
+        notify('error', emptyMsg);
       }
     } catch (err) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Dosyalar içe aktarılırken bir hata oluştu.';
+      const msg = formatImportErrorMessage(err);
       setGlobalError(msg);
       notify('error', msg);
     } finally {
+      // Aynı dosyayı yeniden seçebilmek için input değerini okuma tamamlandıktan sonra sıfırla
+      inputEl.value = '';
       setImportStatus(null);
     }
   };
@@ -762,6 +945,9 @@ export default function App() {
     try {
       await runParallelOcrQueue(targets, patchPageLive, controller.signal, {
         ocrMode,
+        sourceLang,
+        targetLang,
+        otaTranscription,
       });
       await touchActiveProject();
       if (!controller.signal.aborted) {
@@ -792,6 +978,9 @@ export default function App() {
     try {
       await runParallelOcrQueue(targets, patchPageLive, controller.signal, {
         ocrMode,
+        sourceLang,
+        targetLang,
+        otaTranscription,
       });
       await touchActiveProject();
       if (!controller.signal.aborted) {
@@ -813,6 +1002,9 @@ export default function App() {
     if (!target) return;
     await runParallelOcrQueue([target], patchPageLive, undefined, {
       ocrMode,
+      sourceLang,
+      targetLang,
+      otaTranscription,
     });
     await touchActiveProject();
     const after = pagesRef.current.find((p) => p.id === pageId);
@@ -824,21 +1016,92 @@ export default function App() {
   };
 
   const handleTranslatePage = async (pageId: string) => {
-    const target = pagesRef.current.find((p) => p.id === pageId);
-    if (!target || target.blocks.length === 0) return;
-    await runParallelTranslationQueue([target], patchPageLive);
+    const initial = pagesRef.current.find((p) => p.id === pageId);
+    if (!initial) return;
+    let target = initial;
+
+    if (target.blocks.length === 0) {
+      const modeLabel = ocrMode === 'manuscript' ? 'el yazması' : 'standart';
+      notify('success', `Sayfa ${target.order + 1}'de metin yok; ${modeLabel} OCR başlatılıyor...`);
+      await runParallelOcrQueue([target], patchPageLive, undefined, {
+        ocrMode,
+        sourceLang,
+        targetLang,
+        otaTranscription,
+      });
+      await touchActiveProject();
+      const afterOcr = pagesRef.current.find((p) => p.id === pageId);
+      if (!afterOcr || afterOcr.blocks.length === 0) {
+        notify(
+          'error',
+          afterOcr?.error || `Sayfa ${initial.order + 1}'de çevrilecek metin bulunamadı.`,
+        );
+        return;
+      }
+      target = afterOcr;
+    }
+
+    const tgtLabel = getLanguageMeta(targetLang).label;
+    await runParallelTranslationQueue([target], patchPageLive, undefined, {
+      sourceLang,
+      targetLang,
+      otaTranscription,
+    });
     await touchActiveProject();
-    notify('success', `Sayfa ${target.order + 1} Türkçeye çevrildi.`);
+    notify('success', `Sayfa ${target.order + 1} ${tgtLabel} diline çevrildi.`);
   };
 
   const handleTranslateAllPages = async () => {
-    const targets = pagesRef.current.filter(
+    let targets = pagesRef.current.filter(
       (p) => p.status === 'done' && p.blocks.length > 0,
     );
-    if (targets.length === 0) return;
+
+    if (targets.length === 0) {
+      const ocrTargets = pagesRef.current.filter(
+        (p) => p.blocks.length === 0 && p.status !== 'processing',
+      );
+      if (ocrTargets.length === 0) {
+        notify('error', 'Çevrilecek metin veya sayfa bulunamadı.');
+        return;
+      }
+      const modeLabel = ocrMode === 'manuscript' ? 'el yazması' : 'standart';
+      notify(
+        'success',
+        `Sayfalarda metin yok; önce ${modeLabel} OCR başlatılıyor (${ocrTargets.length} sayfa)...`,
+      );
+      const controller = new AbortController();
+      ocrAbortRef.current = controller;
+      setIsBatchOcrRunning(true);
+      try {
+        await runParallelOcrQueue(ocrTargets, patchPageLive, controller.signal, {
+          ocrMode,
+          sourceLang,
+          targetLang,
+          otaTranscription,
+        });
+        await touchActiveProject();
+      } finally {
+        setIsBatchOcrRunning(false);
+        ocrAbortRef.current = null;
+      }
+      if (controller.signal.aborted) return;
+
+      targets = pagesRef.current.filter(
+        (p) => p.status === 'done' && p.blocks.length > 0,
+      );
+      if (targets.length === 0) {
+        notify('error', 'OCR sonrası çevrilecek metin bulunamadı.');
+        return;
+      }
+    }
+
     setIsBatchTranslating(true);
     try {
-      await runParallelTranslationQueue(targets, patchPageLive);
+      await runParallelTranslationQueue(targets, patchPageLive, undefined, {
+        sourceLang,
+        targetLang,
+        otaTranscription,
+      });
       await touchActiveProject();
       notify('success', `${targets.length} sayfanın çevirisi tamamlandı.`);
     } finally {
@@ -976,6 +1239,32 @@ export default function App() {
 
       {/* Main Workspace */}
       <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 pt-4 sm:pt-6 space-y-5">
+        {/* Global Single-Line Import Status & Error Feedback (visible on Home, Pages & Editor) */}
+        {importStatus && nav === 'home' && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-white border border-teal-200 text-xs font-medium text-[#0F2540] flex items-center gap-2 shadow-xs">
+            <Loader2 className="w-4 h-4 animate-spin text-teal-700 shrink-0" />
+            <span className="truncate">{importStatus}</span>
+          </div>
+        )}
+        {globalError && nav === 'home' && (
+          <div
+            role="alert"
+            className="px-3.5 py-2.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 flex items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span className="truncate">{globalError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setGlobalError(null)}
+              className="text-xs font-semibold underline shrink-0"
+            >
+              Gizle
+            </button>
+          </div>
+        )}
+
         {isInitializing ? (
           <div className="py-20 text-center space-y-3">
             <Loader2 className="w-6 h-6 animate-spin text-teal-700 mx-auto" />
@@ -989,6 +1278,7 @@ export default function App() {
             onStartNewScan={openContinuousCamera}
             onImportImages={() => imageInputRef.current?.click()}
             onImportPdf={() => pdfInputRef.current?.click()}
+            onImportJson={() => fileInputRef.current?.click()}
             onOpenProject={(projectId) => {
               const found = projects.find((p) => p.id === projectId);
               if (found) void loadProjectData(found, 'pages');
@@ -1108,11 +1398,16 @@ export default function App() {
                         </button>
                       )}
 
-                      {doneCount > 0 && (
+                      {pages.length > 0 && (
                         <button
                           type="button"
-                          disabled={isBatchTranslating}
+                          disabled={isBatchTranslating || isBatchOcrRunning}
                           onClick={() => void handleTranslateAllPages()}
+                          title={
+                            doneCount === 0
+                              ? 'Metin yok: önce OCR çalıştırılıp ardından çevrilir'
+                              : undefined
+                          }
                           className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-[#F5F7F9] disabled:opacity-50 text-xs font-semibold text-[#1E242B] flex items-center gap-1.5 transition-colors whitespace-nowrap"
                         >
                           {isBatchTranslating ? (
@@ -1120,7 +1415,11 @@ export default function App() {
                           ) : (
                             <Languages className="w-4 h-4 text-teal-700" />
                           )}
-                          <span>Türkçeye Çevir</span>
+                          <span>
+                            {targetLang === 'tr'
+                              ? 'Türkçeye Çevir'
+                              : `${getLanguageMeta(targetLang).label} Çevir`}
+                          </span>
                         </button>
                       )}
 
@@ -1170,6 +1469,47 @@ export default function App() {
                       Ana metin + 4 kenar (haşiye) parçalanıp döndürülerek okunur
                     </span>
                   )}
+                </div>
+
+                {/* Single-row Kaynak -> Hedef Language Selector */}
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={sourceLang}
+                    onChange={(e) => setSourceLang(e.target.value as SupportedLanguage)}
+                    aria-label="Kaynak dil"
+                    className="min-h-[34px] px-2.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-[#0F2540]"
+                  >
+                    {SUPPORTED_LANGUAGES.map((lang) => (
+                      <option key={lang.code} value={lang.code}>
+                        {lang.shortLabel} · {lang.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const prevSrc = sourceLang;
+                      setSourceLang(targetLang);
+                      setTargetLang(prevSrc);
+                    }}
+                    aria-label="Kaynak ve hedef dili değiştir"
+                    title="Dilleri yer değiştir"
+                    className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600 transition-colors"
+                  >
+                    <ArrowLeftRight className="w-3.5 h-3.5" />
+                  </button>
+                  <select
+                    value={targetLang}
+                    onChange={(e) => setTargetLang(e.target.value as SupportedLanguage)}
+                    aria-label="Hedef dil"
+                    className="min-h-[34px] px-2.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-teal-800"
+                  >
+                    {SUPPORTED_LANGUAGES.map((lang) => (
+                      <option key={lang.code} value={lang.code}>
+                        {lang.shortLabel} · {lang.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
 
@@ -1248,6 +1588,7 @@ export default function App() {
                 onSelectPage={setSelectedPageId}
                 onBackToGrid={() => setNav('pages')}
                 onUpdateBlocks={handleUpdateBlocks}
+                onUpdatePage={patchPageLive}
                 onRotatePage={(id) => void handleRotatePage(id)}
                 onMovePage={(from, to) => void handleMovePage(from, to)}
                 onDeletePage={(id) => void handleDeletePage(id)}
@@ -1258,6 +1599,10 @@ export default function App() {
                 onApplyDewarpToPage={handleApplyDewarpToPage}
                 onRunOcrForPage={(id) => void handleRunSinglePageOcr(id)}
                 onTranslatePage={(id) => void handleTranslatePage(id)}
+                sourceLang={sourceLang}
+                targetLang={targetLang}
+                otaTranscription={otaTranscription}
+                onToggleOtaTranscription={setOtaTranscription}
                 onNotify={notify}
               />
             )}
@@ -1334,7 +1679,7 @@ export default function App() {
         ref={fileInputRef}
         type="file"
         multiple
-        accept="image/*,application/pdf,.pdf"
+        accept="image/*,.jpg,.JPG,.jpeg,.JPEG,.png,.PNG,.webp,.WEBP,.gif,.GIF,.bmp,.BMP,.heic,.HEIC,.heif,.HEIF,.avif,.tif,.tiff,application/pdf,application/x-pdf,.pdf,.PDF,application/json,.json,.JSON,.sahife.json,.SAHIFE.JSON"
         onChange={(e) => void handleFileUpload(e)}
         className="hidden"
       />
@@ -1342,7 +1687,7 @@ export default function App() {
         ref={imageInputRef}
         type="file"
         multiple
-        accept="image/*"
+        accept="image/*,.jpg,.JPG,.jpeg,.JPEG,.png,.PNG,.webp,.WEBP,.gif,.GIF,.bmp,.BMP,.heic,.HEIC,.heif,.HEIF,.avif,.tif,.tiff"
         onChange={(e) => void handleFileUpload(e)}
         className="hidden"
       />
@@ -1350,7 +1695,7 @@ export default function App() {
         ref={pdfInputRef}
         type="file"
         multiple
-        accept="application/pdf,.pdf"
+        accept="application/pdf,application/x-pdf,.pdf,.PDF,application/octet-stream,application/json,.json,.JSON,.sahife.json,.SAHIFE.JSON"
         onChange={(e) => void handleFileUpload(e)}
         className="hidden"
       />
@@ -1371,8 +1716,15 @@ export default function App() {
         isOpen={exportOpen}
         onClose={() => setExportOpen(false)}
         projectTitle={activeProject?.title || 'Sahife Kitap'}
+        bookId={
+          activeProject?.id && !/^book_\d{10,}_/.test(activeProject.id)
+            ? activeProject.id
+            : undefined
+        }
         pages={pages}
         activePageId={selectedPageId}
+        sourceLang={sourceLang}
+        targetLang={targetLang}
         onApplyDewarpToPage={handleApplyDewarpToPage}
         onNotify={notify}
       />

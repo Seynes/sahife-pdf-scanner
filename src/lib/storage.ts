@@ -132,3 +132,69 @@ export async function getProjectPageCount(projectId: string): Promise<number> {
   await txDone(tx);
   return count;
 }
+
+export interface ProjectDbSummary {
+  pageCount: number;
+  doneCount: number;
+  errorCount: number;
+  firstThumbnail?: Blob;
+}
+
+/**
+ * Tüm sayfa Blob'larını belleğe doldurmadan IndexedDB cursor ile proje özetini çıkarır.
+ * Yalnızca en düşük `order` değerine sahip sayfanın küçük resmini tutar.
+ */
+export async function getProjectSummaryFromDb(
+  projectId: string,
+): Promise<ProjectDbSummary> {
+  const db = await openDatabase();
+  const tx = db.transaction(STORE_PAGES, 'readonly');
+  const index = tx.objectStore(STORE_PAGES).index('by_project');
+
+  let pageCount = 0;
+  let doneCount = 0;
+  let errorCount = 0;
+  let minOrder = Number.POSITIVE_INFINITY;
+  let firstThumbnail: Blob | undefined;
+
+  await new Promise<void>((resolve, reject) => {
+    const req = index.openCursor(IDBKeyRange.only(projectId));
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) {
+        resolve();
+        return;
+      }
+      const p = cursor.value as BookPage;
+      pageCount += 1;
+      if (p.status === 'done') doneCount += 1;
+      if (p.status === 'error') errorCount += 1;
+      if (p.order < minOrder) {
+        minOrder = p.order;
+        firstThumbnail = p.thumbnailBlob;
+      }
+      cursor.continue();
+    };
+    req.onerror = () => reject(req.error);
+  });
+
+  await txDone(tx);
+  return { pageCount, doneCount, errorCount, firstThumbnail };
+}
+
+/**
+ * Yalnızca belirtilen kimliklere (görünür pencereye) ait sayfaları IndexedDB'den okur.
+ */
+export async function getPagesByIds(pageIds: string[]): Promise<BookPage[]> {
+  if (pageIds.length === 0) return [];
+  const db = await openDatabase();
+  const tx = db.transaction(STORE_PAGES, 'readonly');
+  const store = tx.objectStore(STORE_PAGES);
+  const results = await Promise.all(
+    pageIds.map((id) => reqToPromise<BookPage | undefined>(store.get(id))),
+  );
+  await txDone(tx);
+  return results
+    .filter((p): p is BookPage => p !== undefined)
+    .sort((a, b) => a.order - b.order);
+}

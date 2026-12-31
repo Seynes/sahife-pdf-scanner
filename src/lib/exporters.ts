@@ -12,10 +12,20 @@ import { jsPDF } from 'jspdf';
 import JSZip from 'jszip';
 import type { BlockLocation, BlockType, BookPage, ExportContentMode } from '../types';
 import { buildAlternatingPages, type ExportPageLayout } from './bilingualPages';
+import {
+  DEFAULT_SOURCE_LANG,
+  DEFAULT_TARGET_LANG,
+  getLanguageDirection,
+  type SupportedLanguage,
+} from './languages';
 
 export interface ExportOptions {
   /** Tercümesi eksik bloklarda asıl metni [Tercümesi eksik] uyarısıyla koru (varsayılan: true). */
   includeFallbackForMissing?: boolean;
+  /** Kaynak dil (varsayılan: 'ar'). */
+  sourceLang?: SupportedLanguage;
+  /** Hedef dil (varsayılan: 'tr'). */
+  targetLang?: SupportedLanguage;
 }
 
 function sanitizeFilename(title: string): string {
@@ -81,7 +91,11 @@ function getMarginaliaPrefix(item: ExportLineItem): string {
   return '';
 }
 
-function collectPageExportItems(page: BookPage, mode: ExportContentMode): ExportLineItem[] {
+function collectPageExportItems(
+  page: BookPage,
+  mode: ExportContentMode,
+  targetDir: 'ltr' | 'rtl' = 'ltr',
+): ExportLineItem[] {
   const items: ExportLineItem[] = [];
   for (const blk of page.blocks) {
     const originalText = blk.text.trim();
@@ -99,7 +113,7 @@ function collectPageExportItems(page: BookPage, mode: ExportContentMode): Export
       }
     } else if (mode === 'translation') {
       const txt = translatedText || originalText;
-      const dir = translatedText ? 'ltr' : blk.dir;
+      const dir = translatedText ? targetDir : blk.dir;
       if (txt) {
         items.push({
           kind: blk.type,
@@ -125,7 +139,7 @@ function collectPageExportItems(page: BookPage, mode: ExportContentMode): Export
         items.push({
           kind: blk.type === 'footnote' ? 'footnote' : blk.type === 'hasiye' ? 'hasiye' : blk.type === 'interlinear' ? 'interlinear' : 'paragraph',
           location: blk.location,
-          dir: 'ltr',
+          dir: targetDir,
           text: translatedText,
           footnoteMarker: blk.footnoteMarker,
           isTranslation: true,
@@ -154,6 +168,7 @@ export interface ExportPageUnit {
 function collectAlternatingTranslationItems(
   page: BookPage,
   includeFallbackForMissing: boolean,
+  targetDir: 'ltr' | 'rtl' = 'ltr',
 ): ExportLineItem[] {
   const items: ExportLineItem[] = [];
   for (const blk of page.blocks) {
@@ -165,7 +180,7 @@ function collectAlternatingTranslationItems(
       items.push({
         kind: blk.type,
         location: blk.location,
-        dir: 'ltr',
+        dir: targetDir,
         text: translatedText,
         footnoteMarker: blk.footnoteMarker,
         isTranslation: true,
@@ -203,6 +218,9 @@ export function resolveExportUnits(
   options: ExportOptions = {},
 ): ExportPageUnit[] {
   const includeFallbackForMissing = options.includeFallbackForMissing ?? true;
+  const sourceLang = options.sourceLang ?? DEFAULT_SOURCE_LANG;
+  const targetLang = options.targetLang ?? DEFAULT_TARGET_LANG;
+  const targetDir = getLanguageDirection(targetLang);
   const sorted = [...pages].sort((a, b) => a.order - b.order);
   const isAlternating =
     mode === 'alternating' || (mode === 'bilingual' && layout === 'alternating-ar-tr');
@@ -211,6 +229,8 @@ export function resolveExportUnits(
     const pageById = new Map(sorted.map((p) => [p.id, p]));
     const specs = buildAlternatingPages(sorted, {
       bookTitle: projectTitle,
+      sourceLang,
+      targetLang,
       includeFallbackForMissing,
       skipEmptyPages: true,
     });
@@ -221,7 +241,7 @@ export function resolveExportUnits(
       if (!page) continue;
 
       if (spec.role === 'original') {
-        const origItems = collectPageExportItems(page, 'original');
+        const origItems = collectPageExportItems(page, 'original', targetDir);
         if (origItems.length === 0) continue;
         units.push({
           sourcePageId: spec.sourcePageId,
@@ -240,6 +260,7 @@ export function resolveExportUnits(
         const trItems = collectAlternatingTranslationItems(
           page,
           includeFallbackForMissing,
+          targetDir,
         );
         // Never emit a blank translation page.
         if (trItems.length === 0) continue;
@@ -253,7 +274,7 @@ export function resolveExportUnits(
           referenceLabel: spec.referenceLabel,
           bookTitle: spec.bookTitle,
           sectionHeading: spec.sectionHeading,
-          pageDir: 'ltr',
+          pageDir: targetDir,
           items: trItems,
           missingTranslationCount: spec.missingTranslationCount,
         });
@@ -268,7 +289,7 @@ export function resolveExportUnits(
       sourcePageNumber: page.order + 1,
       pageNumber: idx + 1,
       label: `Sayfa ${idx + 1}`,
-      items: collectPageExportItems(page, mode),
+      items: collectPageExportItems(page, mode, targetDir),
     }))
     .filter((u) => u.items.length > 0);
 }
@@ -623,7 +644,7 @@ p { margin: 0 0 0.85em 0; }
       isAlternating && entry.role === 'translation'
         ? `<div class="page-ref" data-source-page-id="${escapeXml(entry.sourcePageId ?? '')}"><strong>${escapeXml(entry.bookTitle || projectTitle)}</strong> · ${escapeXml(entry.referenceLabel || `Asıl sayfa ${entry.sourcePageNumber ?? entry.pageNumber}'in Türkçe tercümesi`)}${entry.sectionHeading ? ` · ${escapeXml(entry.sectionHeading)}` : ''}${linkedHref ? ` · <a href="${linkedHref}">Asıl sayfaya dön</a>` : ''}</div>\n`
         : includePageNumbers || isAlternating
-          ? `<div class="page-label" data-source-page-id="${escapeXml(entry.sourcePageId ?? '')}">${escapeXml(entry.label)}${isAlternating && linkedHref ? ` · <a href="${linkedHref}">Türkçe tercümeye geç</a>` : ''}</div>\n`
+          ? `<div class="page-label" data-source-page-id="${escapeXml(entry.sourcePageId ?? '')}">${escapeXml(entry.label)}${isAlternating && linkedHref ? ` · <a href="${linkedHref}">Çeviriye geç</a>` : ''}</div>\n`
           : '';
 
     const xhtml = `<?xml version="1.0" encoding="UTF-8"?>
@@ -690,6 +711,13 @@ ${fnHtml}
 </ncx>`,
   );
 
+  const srcLang = options.sourceLang ?? DEFAULT_SOURCE_LANG;
+  const tgtLang = options.targetLang ?? DEFAULT_TARGET_LANG;
+  const dcLanguages =
+    srcLang === tgtLang
+      ? `<dc:language>${escapeXml(tgtLang)}</dc:language>`
+      : `<dc:language>${escapeXml(tgtLang)}</dc:language>\n    <dc:language>${escapeXml(srcLang)}</dc:language>`;
+
   zip.file(
     'OEBPS/content.opf',
     `<?xml version="1.0" encoding="UTF-8"?>
@@ -697,8 +725,7 @@ ${fnHtml}
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:identifier id="pub-id">${bookUuid}</dc:identifier>
     <dc:title>${escapeXml(projectTitle)}</dc:title>
-    <dc:language>tr</dc:language>
-    <dc:language>ar</dc:language>
+    ${dcLanguages}
     <meta property="dcterms:modified">${modifiedIso}</meta>
   </metadata>
   <manifest>

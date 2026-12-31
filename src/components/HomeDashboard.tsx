@@ -33,6 +33,7 @@ interface HomeDashboardProps {
   onStartNewScan: () => void;
   onImportImages: () => void;
   onImportPdf: () => void;
+  onImportJson?: () => void;
   onOpenProject: (projectId: string) => void;
   onOpenActiveOcr: () => void;
   onOpenExportForProject: (projectId: string) => void;
@@ -49,6 +50,7 @@ export function HomeDashboard({
   onStartNewScan,
   onImportImages,
   onImportPdf,
+  onImportJson,
   onOpenProject,
   onOpenActiveOcr,
   onOpenExportForProject,
@@ -148,27 +150,26 @@ export function HomeDashboard({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
           <div className="lg:col-span-7 space-y-2.5">
             <p className="text-xs font-medium text-teal-300 tracking-wide">
-              Dijital Arşiv ve Belge Tarama
+              Sahife · Dijital Kitap Arşivi
             </p>
             <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white text-balance">
-              Kitap ve el yazmalarını net PDF ve metne dönüştürün
+              Kitapları ve el yazmalarını net metne dönüştürün
             </h1>
-            <p className="text-sm text-slate-300 max-w-xl leading-relaxed">
-              Otomatik kenar algılama, perspektif ve kavis düzeltme, Türkçe ve harekeli Arapça (RTL)
-              birebir OCR işlemleri tek çalışma alanında.
+            <p className="text-sm text-slate-300 max-w-lg leading-relaxed">
+              Türkçe ve harekeli Arapça (RTL) birebir OCR, kenar düzeltme ve ardışık AR → TR çıktı.
             </p>
 
             {/* Unboxed Summary Row */}
             <div className="pt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-300 font-tabular">
-              <span>{totals.books} kitap / belge</span>
+              <span>{totals.books} kitap</span>
               <span aria-hidden="true">·</span>
-              <span>{totals.pages} toplam sayfa</span>
+              <span>{totals.pages} sayfa</span>
               <span aria-hidden="true">·</span>
-              <span>{totals.done} OCR tamamlandı</span>
+              <span>{totals.done} okundu</span>
             </div>
           </div>
 
-          {/* Real Quick Actions */}
+          {/* Primary Actions: Tara / İçe Aktar */}
           <div className="lg:col-span-5 grid grid-cols-2 gap-2.5">
             <button
               type="button"
@@ -176,7 +177,7 @@ export function HomeDashboard({
               className="col-span-2 min-h-[52px] px-5 py-3 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
             >
               <Camera className="w-5 h-5" />
-              <span>Yeni Tarama Başlat</span>
+              <span>Tara</span>
             </button>
 
             <button
@@ -185,7 +186,7 @@ export function HomeDashboard({
               className="min-h-[46px] px-3.5 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
             >
               <ImageIcon className="w-4 h-4 text-teal-300 shrink-0" />
-              <span>Galeriden Görsel</span>
+              <span>Görsel İçe Aktar</span>
             </button>
 
             <button
@@ -196,6 +197,16 @@ export function HomeDashboard({
               <FileUp className="w-4 h-4 text-teal-300 shrink-0" />
               <span>PDF İçe Aktar</span>
             </button>
+
+            {onImportJson && (
+              <button
+                type="button"
+                onClick={onImportJson}
+                className="col-span-2 text-[11px] font-medium text-teal-200 hover:text-white underline underline-offset-2 text-center py-0.5 transition-colors"
+              >
+                veya .sahife.json paketi aç
+              </button>
+            )}
           </div>
         </div>
       </section>
